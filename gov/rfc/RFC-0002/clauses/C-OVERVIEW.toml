@@ -1,0 +1,34 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-OVERVIEW"
+title = "Overview"
+kind = "informative"
+status = "active"
+
+[content]
+text = """
+[[RFC-0001]] specifies an ordering and a level-of-detail hierarchy for any
+geometry. This RFC is the point-cloud profile of it: the LAS/LAZ attribute model
+mapped onto columns, and the conditions under which that mapping is reversible.
+Together the two are **VOPC** — Vortex Optimized Point Cloud.
+
+**Scope.** Which LAS point-record fields become which columns and types; how
+related fields are grouped into structs; how Extra Bytes descriptors become
+columns; and what a file must preserve and verify in order to claim it can
+regenerate the LAS file it came from.
+
+**Not in scope.** Everything in [[RFC-0001]] — ordering, the two ordering columns,
+the index declaration, reader verification, level assignment. A conforming VOPC
+file satisfies both documents; neither restates the other.
+
+**Why the split.** [[RFC-0001]] mentions no LAS field and works for polygons. This
+document mentions almost nothing but LAS fields. They finalise and version
+independently, and the first of them is the part that could reasonably be proposed
+upstream while this one stays ours.
+
+**Losslessness is the organising constraint.** A profile that silently discarded
+fields would make every size comparison against LAZ dishonest, because part of the
+saving would be from storing less rather than storing better. Every field of the
+point record therefore has a column, and `C-ROUNDTRIP` states what else must be
+kept so the original file can be rebuilt."""

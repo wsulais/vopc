@@ -1,0 +1,39 @@
+#:schema ../../schema/rfc.schema.json
+
+[govctl]
+id = "RFC-0001"
+title = "Spatial ordering and level of detail for Vortex files"
+version = "0.1.0"
+status = "draft"
+phase = "spec"
+owners = ["@wael"]
+created = "2026-08-05"
+tags = [
+    "architecture",
+    "spatial-index",
+    "level-of-detail",
+    "io-format",
+    "upstream",
+]
+
+[[sections]]
+title = "Summary"
+clauses = ["clauses/C-OVERVIEW.toml"]
+
+[[sections]]
+title = "Specification"
+clauses = [
+    "clauses/C-TERMS.toml",
+    "clauses/C-KEY.toml",
+    "clauses/C-ORDER.toml",
+    "clauses/C-COLUMNS.toml",
+    "clauses/C-DECLARE.toml",
+    "clauses/C-VERIFY.toml",
+    "clauses/C-EXTENT.toml",
+    "clauses/C-ALIGN.toml",
+]
+
+[[changelog]]
+version = "0.1.0"
+date = "2026-08-05"
+notes = "Initial draft"

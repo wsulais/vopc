@@ -1,0 +1,120 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-DECLARE"
+title = "Declared index metadata"
+kind = "normative"
+status = "active"
+
+[content]
+text = """
+A file that is correctly ordered but silent about it is indistinguishable from one
+that is not, so a reader must either trust an unverifiable assumption or scan to find
+out. Worse, a client choosing a level has no way to know what the choice costs:
+`level <= 3` might be a thousand rows or a billion, covering the whole extent or a
+corner of it. The declaration exists to make both answerable from a small read — and
+to carry nothing that is already carried elsewhere.
+
+#### Schema version 1 (normative)
+
+Field names, types and array orders below are part of the contract. `bbox` is
+`[min_x, min_y, min_z, max_x, max_y, max_z]`, ordered as the axes are declared, with
+the `z` pair omitted where the position column has no `z`.
+
+```json
+{
+  "version": 1,
+  "curve": "morton",
+  "axes": [
+    {"name": "x", "bits": 12, "min": 0.0, "max": 32.0},
+    {"name": "y", "bits": 12, "min": 0.0, "max": 32.0},
+    {"name": "z", "bits": 8,  "min": 0.0, "max": 2.0}
+  ],
+  "position_column": "position",
+  "level_column": "level",
+  "morton_column": "morton",
+  "level_semantics": "lod",
+  "levels": [
+    {"level": 0, "rows": 12403, "bbox": [0.01, 0.02, 0.01, 31.98, 31.99, 1.83]},
+    {"level": 1, "rows": 95881, "bbox": [0.00, 0.01, 0.01, 31.99, 32.00, 1.83]}
+  ],
+  "aligned": null
+}
+```
+
+1. A conforming file MUST carry its declaration in a single file-level metadata
+   segment under the key `io.geovortex.index`, holding UTF-8 JSON conforming to the
+   schema above.
+   - The payload MUST carry an integer `version`, and a reader encountering a
+     version it does not know MUST treat the declaration as absent per `C-VERIFY` 4
+     rather than partially interpreting it.
+   - `curve` MUST be `"morton"`. A reader encountering any other value MUST treat
+     the declaration as absent.
+2. The declaration MUST include one entry per level present in the file, each
+   stating that level's row count and the bounding box of its rows.
+   - The row counts MUST sum to the file's row count.
+   - Levels MUST be contiguous from 0 to the maximum present.
+   - Each bounding box MUST be expressed in the position column's coordinate
+     reference system and MUST lie within the declared extent.
+3. The declaration MUST state, for each axis, its name, its bit allocation and the
+   coordinate range that allocation spans.
+   - Bit allocation MUST be stated per axis, so that a key scaled per axis or
+     degenerate in one axis is expressible.
+   - Axis names MUST match the coordinate field names of the position column, and
+     the axis order MUST be the order in which `C-KEY` 2 interleaves them.
+   - The mapping from a coordinate to a cell index is fixed by `C-KEY` 1; nothing
+     further about it may be declared or assumed.
+4. The declaration MUST name the position column, the level column and the Morton
+   column.
+5. The declaration MUST state whether cell-aligned partitioning per `C-ALIGN` is
+   claimed, using `null` for "not claimed" and an integer level for "claimed at
+   level k".
+6. The declaration MUST state whether `level` carries level-of-detail or size-tier
+   semantics, using `"lod"` or `"size"`, per `C-EXTENT` 3.
+7. The declaration MUST NOT carry a coordinate reference system.
+   - The position column's extension metadata carries it, and a second copy would
+     be a second source of truth.
+8. A file lacking this segment is not a conforming file, and a reader MUST NOT treat
+   it as one.
+
+#### Rationale
+
+Item (2) is the substance of the declaration and the reason it is *measured* rather
+than derived. The obvious alternative — declare a node capacity and a root extent,
+and let clients compute cell size and hence point spacing per level, as a cube-rooted
+octree does — fails on exactly the data this specification cares about. A forestry
+tile 32 m across and 1.8 m deep has a ~50:1 aspect ratio, so a per-axis bit
+allocation is wanted; but once the allocation differs per axis there is no single
+spacing scalar to derive, and a client asking "how dense is level 3" gets a different
+answer per axis. Measured row counts and bounding boxes sidestep the arithmetic,
+work identically for isotropic, anisotropic and two-dimensional-degenerate keys, and
+give a viewer what it actually needs: cumulative rows over an area, which divides
+into a density.
+
+Being measured also makes the declaration falsifiable, which a derived figure is not.
+A declared spacing is a claim about the writer's algorithm that no reader can check;
+a declared row count and bounding box are claims about the file that `C-VERIFY` 2
+requires every reader to check against the columns' own statistics.
+
+Making the schema normative rather than illustrative is the difference between a
+convention and a hint. Two implementations can satisfy every numbered obligation
+here and still produce mutually unreadable declarations if the field names are only
+suggested, and this segment *is* the interoperability contract — it is the one thing
+an upstream proposal would ask to register.
+
+The example's bit allocation is chosen to be honest rather than merely legal: 12 bits
+across 32 m gives a ~8 mm cell against a source quantised to 1 cm, and 8 bits across
+the z span gives a comparable cell there. An allocation whose cells are far finer
+than the source quantisation buys nothing and would misrepresent what anisotropy is
+for — matching subdivision to the data's shape, not spending bits on precision the
+data does not carry.
+
+Item (7) is the boundary against duplication, and the coordinate reference system is
+the case that motivated it. The host's geometry types already carry a reference
+system that travels with the column and round-trips through Arrow; a second copy here
+would be authoritative-looking and wrong the first time anyone reprojected a file
+without rewriting its metadata.
+
+Item (8) is stated as a conformance boundary rather than a reader obligation to
+reject, because an undeclared file is still a perfectly good file that should be
+read. What a reader must not do is *assume*, and `C-VERIFY` 4 says what to do instead."""

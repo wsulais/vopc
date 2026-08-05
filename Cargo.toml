@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+# SPDX-FileCopyrightText: Copyright the GeoVortex contributors
+
+[workspace]
+resolver = "3"
+members = ["crates/vopc-bench"]
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+las = { version = "0.10", features = ["laz"] }
+copc-rs = "0.5"
+# copc-rs speaks las 0.9; renamed so it can coexist with the las 0.10 used elsewhere.
+las09 = { package = "las", version = "0.9.5", features = ["laz"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+arrow = "57"
+parquet = "57"
+vortex = { version = "0.83", features = ["tokio"] }
+vortex-geo = "0.83"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+futures = "0.3"

@@ -1,0 +1,53 @@
+[project]
+name = "geovortex"
+default_owner = "@wael"
+
+[paths]
+docs_output = "docs"
+# agent_dir defaults to ".claude"
+
+[schema]
+version = 3
+
+[verification]
+# No default guards yet: there is no code to check. The first work item that
+# lands a VOPC writer MUST add the guards enforcing its clauses — a default
+# guard that cannot pass trains everyone to ignore guard output.
+enabled = false
+
+[source_scan]
+# Clause citations in prose and code are validated like any other reference.
+enabled = true
+include = [
+    "prototypes/**/*.rs",
+    "prototypes/**/*.md",
+    "crates/**/*.rs",
+    "tools/*.py",
+    "*.toml",
+    "*.md",
+    "REUSE.toml",
+    "docs/*.md",
+    "docs/naming/*.md",
+    "docs/findings/*.md",
+]
+# docs/rfc/ and docs/adr/ are deliberately absent: they are `govctl render`
+# output, so scanning them would count every clause's own citations a second
+# time and make `refs` drift invisible.
+# `.claude/` holds vendored skill documentation whose example citations
+# (`RFC-0001:C-FOO`, `ADR-0032`) are illustrative and refer to no artifact here.
+exclude = ["target/**", "**/target/**", ".claude/**"]
+
+[tags]
+# Controlled vocabulary for artifact classification.
+allowed = [
+    "architecture",
+    "io-format",
+    "spatial-index",
+    "level-of-detail",
+    "compression",
+    "performance",
+    "upstream",
+    "vocabulary",
+    "licensing",
+    "breaking-change",
+]

@@ -1,0 +1,76 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-KEY"
+title = "The cell hierarchy and its key"
+kind = "normative"
+status = "active"
+
+[content]
+text = """
+Everything else in this document is arithmetic on a key that was, until this clause,
+never defined. Two implementations can agree on every declared field — curve name,
+per-axis bit allocation, axis ranges — and still produce different keys for the same
+point, because three functions sit between a coordinate and a key and none of them
+is obvious. A file whose key a reader cannot reproduce is a file whose ordering
+means nothing to it.
+
+#### Model sketch
+
+```
+axes            [(bits_x, min_x, max_x), (bits_y, …), (bits_z, …)]
+quantise(v, a)  clamp(floor((v - a.min) / (a.max - a.min) * 2^a.bits), 0, 2^a.bits - 1)
+key             for level in 0 .. max(bits):
+                    for each axis in declared order with bits > level:
+                        emit bit (bits_axis - 1 - level) of quantise(coord, axis)
+```
+
+1. Each axis MUST be quantised independently to an integer cell index using the
+   declared bit allocation and axis range.
+   - The index MUST be `floor((value - min) / (max - min) × 2^bits)`, clamped to the
+     range `0 ..= 2^bits - 1`.
+   - A value equal to the axis maximum MUST therefore take the last index rather
+     than overflowing the allocation.
+   - A value outside the axis range MUST clamp to the nearest valid index and MUST
+     NOT wrap.
+   - An axis whose allocation is zero MUST contribute index 0 and no key bits.
+2. The key MUST be formed by interleaving axis bits **aligned by most significant
+   bit**, level by level.
+   - At level `l`, counting from zero, every axis whose allocation exceeds `l` MUST
+     contribute exactly one bit, being the bit at position `bits - 1 - l` of that
+     axis's index.
+   - Within a level, axes MUST contribute in the order they are declared.
+   - Bits MUST be emitted most significant first, so that the key's leading bits
+     describe the coarsest subdivision.
+3. The cell at level `k` MUST be identified by the leading `p(k)` bits of the key,
+   where `p(k)` is the sum, over levels `0` to `k-1`, of the number of axes whose
+   allocation exceeds that level.
+   - `p(k)` MUST NOT be assumed to equal `k` times the number of axes.
+   - The maximum level MUST be the largest declared bit allocation of any axis.
+4. The total bit allocation across all axes MUST NOT exceed 64.
+
+#### Rationale
+
+Item (2) is the one that has to be stated because getting it wrong is both easy and
+quiet. The natural implementation walks bit planes by absolute position — plane 7,
+plane 6, and so on — emitting an axis's bit whenever that plane is within its
+allocation. Under an anisotropic allocation that is *backwards*: an axis with two
+bits then contributes only at planes 1 and 0, which are the deepest levels, so the
+coarse prefix ignores that axis entirely and every shallow cell is a slab spanning
+its full range. The anisotropic key would then prune worse than an isotropic one on
+precisely the thin data it exists to serve. Aligning by most significant bit instead
+means a short axis stops subdividing once exhausted, which is the intended meaning
+of giving it fewer bits.
+
+Item (3) follows from (2) and is stated separately because the tempting shortcut —
+`level × ndim` — is correct only for an isotropic allocation, and the anisotropic
+case is the one this design cares about. With `(21, 21, 10)` the level-11 prefix
+draws from two axes, not three.
+
+Item (1)'s clamping rule chooses the failure that stays local. A coordinate
+marginally outside the declared extent is almost always a rounding artefact at a
+boundary; clamping puts it in the edge cell, whereas wrapping would place it at the
+opposite side of the file and corrupt both the ordering and every bounding box
+derived from it. The floor-and-clamp form is also what makes `C-DECLARE` 3's
+sufficiency claim true rather than aspirational: given the declared range and
+allocation, the index is fully determined."""

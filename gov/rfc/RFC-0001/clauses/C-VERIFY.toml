@@ -1,0 +1,91 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-VERIFY"
+title = "Reader verification and refusal"
+kind = "normative"
+status = "active"
+
+[content]
+text = """
+Every obligation in `C-DECLARE` is a statement the writer makes about itself. Left
+there, "the declaration MUST be accurate" is the unfalsifiable shape: any
+implementation may assert that it was, and no test can hold it to the claim. This
+clause moves the burden to the reader, where it can be discharged cheaply, and fixes
+what happens when the claim does not hold.
+
+1. A reader that relies on the declaration MUST verify it before use, and MUST fail
+   the read when a check in (2) fails.
+   - A reader relies on the declaration if any query plan it forms, any result it
+     returns, or any property it reports depends on a declared value.
+   - The failure MUST name the check that failed.
+   - The reader MUST NOT proceed with the declaration ignored, and MUST NOT
+     substitute a value it computed itself for a declared value that disagreed with
+     it.
+2. The required checks are:
+   - the named level, Morton and position columns exist and have the types
+     `C-COLUMNS` 1 and 3 require;
+   - the declared axis names match the position column's coordinate field names,
+     and the declared levels are contiguous from zero;
+   - the declared per-level row counts sum to the file's row count;
+   - the level column's per-zone values are non-decreasing over the file in storage
+     order, tested as `zone[i].max <= zone[i+1].min`;
+   - the Morton column's per-zone values are non-decreasing within each level,
+     tested as `zone[i].max <= zone[i+1].min` over each maximal run of zones whose
+     level minimum equals their level maximum;
+   - for each zone, the range of cell codes implied by the position column's
+     per-zone bounding box contains that zone's Morton range, per `C-COLUMNS` 5;
+   - on every axis, the declared level-0 bounding box reaches within one level-1
+     cell edge of the union of the declared per-level bounding boxes, per
+     `C-ORDER` 3;
+   - the position column's per-zone bounding boxes lie within the declared extent.
+3. The cost of (2) MUST be linear in the number of zones and independent of the
+   number of rows, and the checks MUST NOT read row data.
+   - A reader MUST be able to report the number of zones it examined, so that the
+     bound is observable rather than asserted.
+4. Where the declaration is absent, or carries an unrecognised schema version, a
+   reader MUST read the file as ordinary host data.
+   - It MUST NOT reject the file.
+   - It MUST NOT report level-of-detail or ordering properties for it, whether or
+     not the file appears to have them.
+5. A reader that implements none of the level-of-detail behaviour this RFC enables
+   is conforming, provided it satisfies (4).
+6. Where the position column carries no per-zone bounding-box statistic, the checks
+   in (2) that require one MUST be reported as unperformed rather than as passed.
+   - A reader MUST NOT treat an unperformed check as a failure, and MUST NOT treat
+     it as a pass.
+
+#### Rationale
+
+Item (2) is chosen to be decidable from statistics that already exist. Minimum and
+maximum are per-zone defaults for every numeric column, which covers the level and
+Morton checks, and the host's geometry support contributes a per-zone bounding-box
+aggregate for geometry columns, which covers the position checks. A zone map is a
+single small auxiliary read, so each check reduces to comparing values a reader is
+fetching anyway.
+
+Two of the checks are stated as `zone[i].max <= zone[i+1].min` rather than as
+non-decreasing maxima, because the weaker form admits real violations: zones whose
+level ranges are `[0,5]` then `[1,5]` have non-decreasing maxima and are plainly
+unsorted. The stronger form costs the same and is exactly right given that
+`C-ORDER` 1 permits ties.
+
+The Morton check is scoped to runs of zones that lie wholly within one level.
+Level boundaries fall at row granularity and therefore usually *inside* a zone, and
+a straddling zone's Morton minimum and maximum sit on opposite sides of a reset —
+so including it would make the check fail on correct files. Excluding it leaves a
+small blind spot at each level boundary, which is the honest trade: the alternative
+is a check no conforming file passes.
+
+Item (6) exists because the geometry bounding-box aggregate is contributed by
+session registration rather than by the file format. A file written without the
+host's geometry support registered has no such statistic, and without this item
+`C-VERIFY` 1 would force a reader to fail a file that is otherwise perfectly
+conforming. Distinguishing "unperformed" from "passed" keeps that concession from
+becoming a hole: a reader that cannot check cannot claim it did.
+
+Items (4) and (5) together are the refusal half of this specification, and they are
+implementable before any writer exists. A reader that does nothing but read files
+and decline to make claims about their ordering is fully conforming. That matters
+for adoption: honesty does not wait on capability, and the first implementation of
+this RFC can be a reader that refuses to lie."""

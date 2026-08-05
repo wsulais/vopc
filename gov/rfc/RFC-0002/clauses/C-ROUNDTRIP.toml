@@ -1,0 +1,92 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-ROUNDTRIP"
+title = "Lossless round-trip"
+kind = "normative"
+status = "active"
+
+[content]
+text = """
+"Lossless" is the easiest claim in this specification to make and the easiest to make
+falsely. A converter that drops the edge-of-flight-line bit, or applies an Extra Bytes
+scale, or quantises a coordinate through a float that cannot hold it, produces a file
+that looks complete and passes every test anyone thought to write — until someone
+needs the original back. The claim is also load-bearing beyond correctness: a size
+comparison against LAZ is only honest if both files carry the same information.
+
+1. A file converted from a LAS or LAZ source MUST be able to regenerate the
+   **multiset** of that source's point records, byte-for-byte per record, and MUST
+   declare that it can per `C-PROFILE-DECLARE` 5.
+   - The original *sequence* of records MUST NOT be claimed. `[[RFC-0001:C-ORDER]]` 1
+     reorders rows and no column preserves the source index, so a regenerated file
+     is record-for-record identical as a multiset and is not byte-identical as a file.
+   - The obligation is on the point records, not on the compressed stream: LAZ
+     encoding is not required to be reproducible.
+   - A file with no LAS or LAZ provenance MUST declare none, and this clause then
+     imposes nothing on it.
+2. The declaration of `C-PROFILE-DECLARE` MUST carry every datum needed for that
+   regeneration which is not recoverable from the columns themselves, including the
+   coordinate scale and offset, the source record format and version, the GPS time
+   representation, every Extra Bytes descriptor, and the preserved header and
+   variable-length records.
+   - Header fields whose values depend on record order — offsets into waveform or
+     extended variable-length payloads — MUST NOT be relied upon after regeneration,
+     and a regenerating writer MUST recompute them.
+3. A writer MUST verify coordinate recovery for every point before claiming (1), and
+   MUST refuse to write the file when any point fails.
+   - The check is that recovering the source integer from the stored coordinate by
+     `round((stored - offset) / scale)` returns that integer exactly.
+   - The refusal MUST name the failing point and the axis.
+   - A writer MUST NOT substitute a nearby representable coordinate for one that
+     fails.
+4. A reader MUST NOT present a file as regenerable unless the file declares it per
+   (1).
+   - A reader that implements no regeneration at all is conforming.
+
+#### Rationale
+
+Item (1)'s retreat from "byte-for-byte file" to "byte-for-byte record, as a multiset"
+is a correction rather than a weakening: the stronger claim was impossible. LAS point
+records are a sequence, `[[RFC-0001:C-ORDER]]` 1 mandates sorting by `(level, morton)`,
+and nothing stores where a row came from — so the original order is unrecoverable by
+construction. The alternative considered was a `source_index` column, which would
+restore the sequence exactly; it was rejected because such a column Morton-sorts to
+near-random and would compress badly, adding real bytes to every file to preserve an
+ordering that no consumer of a spatially indexed file has asked for. Stating the
+limit plainly is worth more than a promise no conforming file could keep.
+
+Item (3) is what keeps (1) from being an assertion, and it is deliberately a per-point
+check rather than a bound computed from the extent. A closed-form precondition is
+derivable — recovery is exact while the coordinate scale exceeds a small multiple of
+the floating-point spacing at the largest coordinate magnitude — and for real data the
+margin is enormous: a projected northing near 3.0e6 metres with a 0.0001 m scale clears
+it by roughly five orders of magnitude. But LAS permits any declared scale, including
+scales fine enough to break recovery at large offsets, and a bound is exactly the kind
+of reasoning that is correct when written and silently wrong after someone changes the
+coordinate reference system. Checking every point costs one comparison per coordinate
+during a conversion that already reads every point.
+
+The prohibition on substituting a nearby coordinate exists because that is the tempting
+repair. A converter that stores the closest representable value has produced a file
+wrong by less than a scale unit that claims to be exact; the error is invisible and
+impossible to detect later. Refusing is the only honest response, and it is available
+before any regeneration code exists.
+
+Item (4) is the refusal half. A reader that never regenerates anything is conforming
+as long as it declines to claim otherwise, so this clause can be satisfied in full by
+an implementation that has not written a line of LAS output. Note that the
+regenerability declaration is not verifiable from the artifact alone — item 3's check
+is a writer-side obligation that leaves no file-observable trace. That is a genuine
+limit: this claim is testable against an implementation, not against a file.
+
+#### Note (integer coordinates)
+
+Coordinates are stored as 64-bit floats because that is what the host's geometry type
+enforces, and storing the source integers directly would mean leaving that type and
+reimplementing the bounding-box statistic, the spatial pruning rules and the
+coordinate-reference-system convention that come with it. The cost is that raw position
+occupies twice the bytes LAS uses, recovered — if at all — by floating-point compression
+designed for exactly this case. Whether it is recovered is an open measurement, and a
+future revision may specify an integer coordinate representation on the strength of it.
+This clause is written so that such a revision changes item (3) alone."""

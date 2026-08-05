@@ -1,0 +1,34 @@
+#:schema ../../schema/rfc.schema.json
+
+[govctl]
+id = "RFC-0002"
+title = "VOPC: a point-cloud profile for LAS and LAZ data"
+version = "0.1.0"
+status = "draft"
+phase = "spec"
+owners = ["@wael"]
+created = "2026-08-05"
+tags = [
+    "io-format",
+    "vocabulary",
+    "architecture",
+    "compression",
+]
+
+[[sections]]
+title = "Summary"
+clauses = ["clauses/C-OVERVIEW.toml"]
+
+[[sections]]
+title = "Specification"
+clauses = [
+    "clauses/C-PROFILE-DECLARE.toml",
+    "clauses/C-ATTRS.toml",
+    "clauses/C-EXTRABYTES.toml",
+    "clauses/C-ROUNDTRIP.toml",
+]
+
+[[changelog]]
+version = "0.1.0"
+date = "2026-08-05"
+notes = "Initial draft"

@@ -1,0 +1,58 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-TERMS"
+title = "Terms"
+kind = "normative"
+status = "active"
+
+[content]
+text = """
+This specification sits on top of a host format that has three distinct units along
+the row axis, and the words for them are easy to conflate. A single document that
+says "chunk" in one clause, "zone" in another and "partition" in a third has not
+said the same thing three times — it has left a reader to guess which unit an
+obligation binds, and obligations about pruning bind to one unit and obligations
+about boundaries to another.
+
+1. **Zone** MUST mean the unit at which the host carries per-column aggregate
+   statistics.
+   - Zones are the unit pruning operates on: a predicate is falsified against a
+     zone's statistics and the zone is skipped or read whole.
+   - A host MAY constrain every zone in a layout to the same row count. This
+     specification does not assume otherwise.
+2. **Partition** MUST mean the unit at which the host stores independently readable
+   runs of rows.
+   - Partitions MAY vary in row count.
+   - A partition is not necessarily a zone, and this specification does not assume
+     any alignment between them except where `C-ALIGN` requires it.
+3. **Cell** MUST mean a region of the coordinate space identified by a prefix of the
+   key defined in `C-KEY`, and **level** the depth of that prefix.
+   - A cell is a property of the coordinate space, never of the file's storage. Two
+     rows in one cell need not be in one zone or one partition.
+4. **Declared extent** MUST mean the axis ranges declared under `C-DECLARE` 3, which
+   together bound the coordinate space the key covers.
+   - The declared extent is not the data's bounding box. Data occupies some subset
+     of it, and the per-level bounding boxes of `C-DECLARE` 2 describe that subset.
+5. **Host** MUST mean the underlying columnar file format and its geometry support.
+   - Obligations phrased against the host constrain what a conforming file asks of
+     it, not what the host must implement.
+
+#### Rationale
+
+Item (1) and item (2) exist because conflating them produced a real error earlier in
+this design: pruning was reasoned about as a property of chunks, when the host
+carries statistics on zones and chunks carry none. The distinction is not pedantry —
+it determines which unit an alignment claim can be verified against, which is why
+`C-ALIGN` has to name one explicitly.
+
+Item (3)'s insistence that a cell is a property of the coordinate space is the
+separation that keeps this specification portable. A cell is defined by arithmetic
+on coordinates; whether the rows of a cell happen to be contiguous, or share a
+zone, is a storage question that the ordering influences but does not determine.
+
+Item (4) closes a gap that made an obligation elsewhere untestable: "the whole
+declared extent" was used before anything declared an extent. Naming the axis
+ranges as the extent, and explicitly denying that the extent is the data's bounding
+box, is what lets `C-ORDER` 3 state a coverage requirement that a file can actually
+meet — a finite point set never fills its grid exactly."""

@@ -1,0 +1,36 @@
+version = 1
+
+# Machine-readable licensing (https://reuse.software). Authored code carries
+# inline SPDX headers; this file bulk-annotates the authored non-code files that
+# do not take comment headers cleanly.
+#
+# POLICY — one licence for the whole repository: `Apache-2.0 OR MIT`.
+# Upstream Vortex is Apache-2.0, so anything here can be contributed upstream
+# without a licence change; MIT is in the pair because it is the Rust ecosystem
+# default and it is the escape hatch for GPL-2.0-only consumers.
+#
+# There is deliberately no copyleft split of the kind Strider has: this
+# repository produces a library and a specification, never an application.
+
+[[annotations]]
+path = [
+    "**/*.md",
+    "*.toml",
+    "gov/**",
+    "docs/**",
+    ".gitignore",
+    "devenv.nix",
+    "devenv.yaml",
+    "devenv.lock",
+    ".envrc",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "Copyright the GeoVortex contributors"
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+# Prototype evidence files are verbatim tool output — recorded, not authored.
+[[annotations]]
+path = ["prototypes/**/EVIDENCE.txt", "prototypes/**/Cargo.lock"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "Copyright the GeoVortex contributors"
+SPDX-License-Identifier = "Apache-2.0 OR MIT"

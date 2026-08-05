@@ -1,0 +1,66 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-EXTENT"
+title = "Level assignment for extended geometries"
+kind = "normative"
+status = "active"
+
+[content]
+text = """
+A single position has one cell at every level and therefore one Morton code. A
+polygon has neither. Without a rule for extended geometries this specification
+would be silently point-only — its ordering undefined for every geometry type
+`vortex-geo` supports beyond `point` — and the generalisation it claims would be
+an aspiration rather than a requirement.
+
+1. For a row whose geometry occupies more than one position, `level` MUST be the
+   deepest level at which some single cell wholly contains the geometry's bounding
+   box, and the Morton code MUST be that cell's code.
+   - A geometry contained by no cell other than the root cell MUST take level 0.
+   - A geometry whose bounding box straddles a cell boundary at level k therefore
+     takes a level shallower than k, even where the geometry is small.
+2. The obligations of `C-ORDER` apply unchanged.
+   - A geometry MUST NOT be stored at more than one level.
+   - The sort key MUST be computed the same way as for a position: `level` first,
+     then Morton code.
+3. Where a file's rows are geometries rather than positions, the declaration MUST
+   state that `level` carries size-tier rather than level-of-detail semantics per
+   `C-DECLARE` 6.
+   - Under size-tier semantics, `level <= k` selects every row whose geometry is
+     at least as large as a cell at level k, not a decimated sample.
+4. A reader MUST NOT present a level-filtered result as a simplified, decimated or
+   generalised version of the geometry set.
+   - Each returned geometry MUST be returned at full fidelity, with its vertices
+     unmodified.
+
+#### Rationale
+
+Item (1) is what makes the generalisation free rather than a second mechanism. The
+smallest enclosing cell gives an extended geometry exactly the two values a
+position has, so the sort key, the stored columns, the declaration and the
+verification all apply without alteration; only the interpretation of `level`
+changes. Nothing in `C-ORDER`, `C-COLUMNS`, `C-DECLARE` or `C-VERIFY` needed a
+special case to accommodate this clause, which is the test of whether a
+generalisation is real.
+
+The promotion behaviour in (1)'s second bullet is a known cost, stated rather than
+hidden. A small feature that happens to lie across a cell boundary is assigned a
+much shallower level than its size warrants, so it appears in coarser selections
+than it should. The alternative — assigning it the level its size implies and
+accepting that it belongs to two cells — would break `C-ORDER` 2, because the row
+would need storing twice or an arbitrary tie-break would put it in a cell that
+does not contain it. Over-selection is the safe failure: a prefix read that returns
+a feature too early is still complete, whereas one that omits a feature is wrong.
+
+Item (4) forecloses a misreading that the analogy with tile pyramids invites.
+Filtering by level selects *which* features are returned; it never alters a
+returned feature. A vector tile pyramid does both, simplifying geometry as it
+generalises, and a client that assumed the same of this ordering would produce
+correct-looking output at the wrong fidelity. Stating it as a prohibition on what
+a reader may present keeps the obligation checkable at the interface rather than
+buried in a note.
+
+That a feature is stored once regardless of how many zoom levels would display it
+is a comparative advantage over a tile pyramid, and the comparison is argued in the
+accompanying architecture decision rather than here."""

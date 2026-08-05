@@ -1,0 +1,375 @@
+SPDX-License-Identifier: Apache-2.0 OR MIT
+SPDX-FileCopyrightText: Copyright the GeoVortex contributors
+
+VOPC BENCHMARK — EVIDENCE
+=========================
+
+Run 1 — 2026-08-05 — baseline only (arm 0)
+------------------------------------------
+
+Harness   crates/vopc-bench, criterion 0.8.2, release profile
+Host      Linux 6.18.28, cargo 1.97.1
+Input     /tank/pointcloud/analysis-omar/work/block003_c5/t13_12.laz
+          5,627,177 points, 83,176,275 B, LAS 1.4 point format 7 + 20 B Extra Bytes
+          extent X[352301,352333] Y[3023445,3023477] Z[0.010,1.830], scale 0.01
+Cache     WARM only. Cold-cache numbers are NOT reported: /tank is ZFS and its ARC
+          cannot be evicted by an unprivileged process, and the harness declines to
+          label a warm run cold. See measure::try_evict.
+Threads   Default. Not yet pinned to single-threaded; LAZ decode via the `las` crate.
+
+QUERY RESULTS (deterministic values, not timings)
+
+    full_scan               5,627,177
+    window_lod                321,410     centred window, 25% of each axis
+    height_band  (z)        1,214,839     z in [0.5, 1.5]
+    height_above_ground       640,728     HeightAboveGround in [0.5, 1.5]
+    classification_ground     350,957     classification == 2
+    verticality                   753     Verticality > 0.9
+    tree_id_distinct            1,351
+    tree_id_max_bucket      5,143,053     91.4% of points share one tree_id
+
+WALL CLOCK, ARM 0 (LAZ), warm cache, 10 samples per group
+
+    encode                          218.81 µs   (identity: the source IS the artifact)
+    decode/full_scan                  2.4515 s
+    pushdown/window_lod               2.4378 s
+    pushdown/height_band_z            2.4339 s
+    pushdown/height_above_ground      2.4538 s
+    pushdown/classification_ground    2.4475 s
+    pushdown/verticality              2.4464 s
+    projection/tree_id_histogram      2.4764 s
+
+FINDING — LAZ HAS NO PUSHDOWN
+
+    Every query shape costs the same, within ~2% (2.4339 s to 2.4764 s, spread
+    0.043 s). Selecting 753 points costs what selecting 5,627,177 costs. This is
+    not a defect in the measurement; it is what a record-oriented arithmetic-coded
+    format does — every field of every record must be decoded before any predicate
+    can be evaluated.
+
+    This is the floor the rest of the comparison is measured against, and it is
+    why arm 2 (Parquet) matters: some of the margin any columnar arm shows over
+    this will be "columnar beats record-oriented", not "Vortex" and not "our
+    ordering". Attributing it correctly requires arms 2 and 3, neither of which
+    exists yet.
+
+    Note the projection query — a histogram over one 4-byte attribute — is the
+    SLOWEST of the eight, at 2.4764 s. It reads 4 bytes per point of information
+    and pays 56 bytes per point of decode. That ratio is the single clearest
+    statement of what a columnar layout is for.
+
+NOT YET MEASURED
+
+    Arms 1 (COPC), 2 (Parquet), 3 (Vortex), 4a (ordering only), 4b (cell-aligned),
+    4c (anisotropic) are declared in the registry and report as unavailable with
+    the reason. No cross-arm comparison, no coordinate-cost measurement, and no
+    answer to any hypothesis is available from this run.
+
+    Specifically OPEN:
+      - whether ALP recovers the 2x that f64 coordinates cost vs LAS packed i32
+        (ledger Q20; needs arm 3)
+      - the per-axis projection cost of the geometry extension type
+        (docs/upstream/extension-struct-shredding.md; needs arm 4a run twice)
+      - whether Morton-prefix alignment beats ordering alone
+        (RFC-0001:C-ALIGN; needs arms 4a and 4b)
+
+CAVEATS ON THIS RUN
+
+    - Warm cache only, as above.
+    - Not single-threaded; the honesty constraint in NOTES.md asks for
+      single-threaded first, and this run does not satisfy it. It matters little
+      for a one-arm baseline and will matter a great deal once Vortex, which
+      parallelises, is in the comparison.
+    - Decode cost is not yet separated from IO. The callgrind harness
+      (benches/decode_cost.rs, --features callgrind) exists but was not run.
+    - PDAL in this environment is 2.10.2, not the 2.9.3 recorded in NOTES.md.
+
+
+Run 2 — 2026-08-05 — arms 0, 2, 3
+---------------------------------
+
+Arms 2 (Parquet, zstd, separated x/y/z) and 3 (Vortex + vortex-geo point column,
+file order) now build and answer the query set. Same tile, same warm-cache caveat.
+
+CORRECTNESS GATE: PASSED
+
+    All three arms agree on every comparable query result:
+
+        full_scan             5,627,177
+        window_lod              321,410
+        height_band (z)       1,214,839
+        height_above_ground     640,728
+        classification_ground   350,957
+        verticality                 753
+        tree_id_distinct          1,351
+        tree_id_max_bucket    5,143,053
+
+    Three independent decode paths — LAZ arithmetic decoding, Parquet/Arrow, and
+    Vortex — over three separately written artifacts, agreeing exactly. That is the
+    strongest evidence available that the columnar conversions are lossless in the
+    fields the queries touch.
+
+SIZE ON DISK — AND THE FIRST RESULT THAT CONTRADICTS EXPECTATIONS
+
+    arm 0  LAZ      83,176,275 B   14.78 B/point   baseline
+    arm 2  Parquet  98,849,910 B   17.57 B/point   +18.8% vs LAZ
+    arm 3  Vortex  102,295,872 B   18.18 B/point   +23.0% vs LAZ
+
+    BOTH COLUMNAR ARMS ARE LARGER THAN LAZ. This was not the expected direction and
+    it is worth stating plainly before any further work: LAZ is a strong compressor
+    for point records, and the columnar arms are paying for
+
+      (a) f64 coordinates — 24 B/point raw against LAS's packed 12 B, which is the
+          cost RFC-0002:C-ROUNDTRIP's "Note (integer coordinates)" flags and which
+          ledger Q20 exists to measure; and
+      (b) unpacked bit fields — RFC-0002:C-ATTRS 2 deliberately separates flags and
+          return counters that LAS packs into two bytes, on the argument that
+          separated low-cardinality columns compress better and can prune. On size
+          alone, that argument has not yet paid.
+
+    Neither of these is yet isolated. Q20 needs the position column's compressed
+    size specifically, which arm 3 does not yet report (arm 2 does, via the Parquet
+    column index; the Vortex equivalent needs the layout walked).
+
+    Caveat on arm 3: the file is written with default chunking over a SINGLE array,
+    so it gets one chunk. That is not a realistic Vortex configuration and almost
+    certainly hurts both size and pruning. Re-run with the stream chunked before
+    drawing any conclusion about Vortex's encoding.
+
+LOD REFINEMENT — THE HIERARCHICAL CASE
+
+    A new case models what a viewer actually does: descend levels 0..3 over a
+    window, drawing a coarse sample first and refining.
+
+    None of arms 0, 2 or 3 has a level column, so none can return a coarse sample.
+    Their only correct answer at every step is the full-detail window, so all three
+    report 4 x 321,410 = 1,285,640 rows returned across the sequence.
+
+    This is not a defect in those formats being measured unfairly — it is the
+    question they cannot answer. The comparison only becomes interesting when arm 4a
+    exists and can answer step j as a prefix. Until then the case documents the
+    asymmetry rather than measuring it.
+
+STILL NOT MEASURED
+
+    Arms 1 (COPC), 4a, 4b, 4c. No hypothesis about the ordering is answered.
+    Timings for arms 2 and 3 not yet collected (report is values and sizes only).
+
+
+Run 3 — 2026-08-05 — chunked vs single-chunk Vortex
+--------------------------------------------------
+
+    arm 3   Vortex, 8192-row input chunks   102,295,872 B
+    arm 3s  Vortex, single input array      102,295,872 B
+
+    BYTE-IDENTICAL. Input chunking made no difference whatsoever.
+
+    This CORRECTS the caveat recorded under Run 2, which said arm 3's single-chunk
+    write was unrealistic and probably hurt its numbers. It did not. The stock write
+    pipeline repartitions the stream itself — docs/findings/vortex-layout-0.83-audit.md
+    records it precisely: step 1 forces a fixed row_block_size (8192) and step 4
+    coalesces to a ~1 MB byte target, so whatever chunking the input carries is
+    discarded before any layout is built.
+
+    The chunking path is verified to have run: chunk() splits at 8192 rows and 5.6M
+    rows well exceeds that, so the stream carried ~687 arrays rather than one.
+    Identical output from 687 chunks and from 1 is therefore evidence of writer-side
+    normalisation, not of a no-op. (Inference from byte equality plus the audit, not
+    from inspecting the emitted layout tree — worth confirming by dumping the tree.)
+
+    Consequence: arm 3's +23% size against LAZ stands as measured, and cannot be
+    blamed on chunking. It is f64 coordinates and unpacked bit fields.
+
+    Consequence for RFC-0001:C-ALIGN: this is the same mechanism that makes
+    cell-aligned partitioning impossible with the stock writer, now observed rather
+    than only read in the source. Arm 4b will need the custom LayoutStrategy exactly
+    as the clause's Note (substrate) says.
+
+ARM 1 (COPC) — WAS BLOCKED, NOW RESOLVED (see Run 4)
+
+    [superseded] Original diagnosis retained below for the record.
+
+    An implementation is written and parked at crates/vopc-bench/src/arms/copc.rs.blocked.
+    It uses copc-rs's LodSelection::LevelMinMax(0, k) with BoundsSelection::Within,
+    which is a genuine hierarchical prefix over a spatial window — exactly the
+    hierarchical load the lod_refine case wants to measure.
+
+    It does not compile. copc-rs 0.5.0 (the latest release, May 2025) pins las 0.9.2
+    and laz ^0.9.2, while this harness uses las 0.10 which requires laz ^0.12. The
+    two laz majors coexist in the tree, and copc-rs's writer then fails to typecheck
+    its own `header.laz_vlr()` against its own compressor.
+
+    Routes, cheapest first:
+      1. Downgrade the harness to las 0.9.2 so everything unifies on laz 0.9. Costs a
+         rewrite of columns.rs and laz.rs, which currently use the 0.10 read_all/
+         PointData API rather than 0.9's Read trait and points() iterator.
+      2. [patch.crates-io] a fixed copc-rs, or vendor it.
+      3. Build the COPC with PDAL and read its hierarchy by hand.
+
+    Renaming a dependency in Cargo.toml does NOT help here: renaming lets one crate
+    depend on two versions of another, but the conflict is internal to copc-rs,
+    between its own las and its own laz.
+
+
+Run 4 — 2026-08-05 — COPC lands; the hierarchy is measured
+----------------------------------------------------------
+
+THE DEPENDENCY BLOCK, AND WHAT IT ACTUALLY WAS
+
+    Not a two-crate-versions problem in our tree. `copc-rs` 0.5.0 requires
+    `las ^0.9.2` AND `laz ^0.9.2` directly. Cargo resolved that `las` to the newest
+    0.9.x — 0.9.11 — which had moved to `laz ^0.12.0`. So inside copc-rs,
+    `header.laz_vlr()` returned a laz-0.12 type while its own compressor expected
+    laz-0.9. copc-rs's own two dependencies disagreed.
+
+    Fix, two lines and no rewrite:
+      cargo update -p las@0.9.11 --precise 0.9.5     # last 0.9.x on laz ^0.9.1
+      las09 = { package = "las", version = "0.9.5", features = ["laz"] }
+
+    The rename is what lets `las` 0.9.5 and `las` 0.10 coexist so the COPC arm can
+    speak copc-rs's dialect at the boundary while the rest of the harness stays on
+    0.10. `ExtraLayout::from_vlrs` was added as a version-agnostic entry point,
+    because a descriptor record is just bytes.
+
+SIZE
+
+    arm 0   LAZ               83,176,275 B   14.78 B/pt
+    arm 1   COPC              89,729,936 B   15.95 B/pt   +7.9% vs LAZ
+    arm 2   Parquet           98,849,910 B   17.57 B/pt   +18.8%
+    arm 3   Vortex           102,295,872 B   18.18 B/pt   +23.0%
+    arm 3s  Vortex 1-chunk   102,295,872 B   18.18 B/pt   +23.0%
+
+    COPC costs ~8% over flat LAZ for its hierarchy. That is the price of the
+    capability the next section measures.
+
+THE HIERARCHICAL RESULT — lod_refine
+
+    Rows returned across a viewer descending levels 0..3 over a centred window:
+
+        arm 0   LAZ              1,285,640
+        arm 1   COPC                15,421      83x fewer
+        arm 2   Parquet          1,285,640
+        arm 3   Vortex           1,285,640
+        arm 3s  Vortex 1-chunk   1,285,640
+
+    This is the first measurement in the whole benchmark that separates a
+    hierarchical format from a flat one, and the separation is nearly two orders of
+    magnitude. Every flat arm must return the full-detail window at every refinement
+    step because it has no coarse sample to offer; COPC returns a genuine prefix via
+    LodSelection::LevelMinMax(0, k) intersected with the spatial bounds.
+
+    This is the capability RFC-0001 claims to reconstruct in a columnar file. Arm 4a
+    is what tests that claim. Until it exists, the honest reading is: COPC wins this
+    case decisively, and VOPC has not yet been shown to match it.
+
+CORRECTNESS GATE — CAUGHT A REAL DEFECT
+
+    The five arms NO LONGER all agree. COPC is short by exactly 10 points:
+
+        full_scan            LAZ/Parquet/Vortex 5,627,177   COPC 5,627,167
+        height_band          1,214,839                      1,214,829
+        height_above_ground    640,728                        640,718
+        tree_id_max_bucket   5,143,053                      5,143,044
+
+    Ten points, 1.8 parts per million, consistently missing across every predicate —
+    so they are absent from the artifact, not miscounted by a query. Either
+    copc-rs's writer drops them, or the `-1, -1` automatic node sizing does.
+
+    NOT YET DIAGNOSED. It must be, before any COPC number is published: a format
+    that silently loses points is not a valid baseline, and a 10-point loss would be
+    invisible to any timing-only comparison. This is precisely what the
+    agreement gate exists to catch, and it earned its place on its first real use.
+
+    Note this now aborts `cargo bench`, by design — assert_agreement covers
+    full_scan, so timings will not be produced while the arms disagree.
+
+Q20 ANSWERED — f64 COORDINATES ARE FREE
+
+    From the Parquet position column (the only arm reporting per-column bytes):
+
+        points                 5,627,177
+        raw as LAS i32        67,526,124 B   (12 B/pt)
+        raw as f64           135,052,248 B   (24 B/pt)
+        compressed            18,775,615 B   ( 3.34 B/pt)
+        recovery ratio              1.72x
+        f64_is_free                  TRUE
+
+    The position column compresses to well under a THIRD of what LAS's packed
+    integers would occupy raw. The 2x penalty for storing f64 is not merely
+    recovered, it is beaten.
+
+    This supports keeping the host geometry type — ADR-0004 and
+    RFC-0002:C-ROUNDTRIP's Note (integer coordinates) — on evidence rather than
+    expectation. Ledger Q20 can close, with two caveats:
+      - measured with Parquet + zstd, NOT Vortex + ALP. Arm 3 does not yet report
+        per-column bytes; the Vortex figure may differ.
+      - it also means the +18.8% and +23.0% total overruns are NOT the coordinates.
+        The Run 2 hypothesis (a) is refuted; hypothesis (b), the unpacked bit
+        fields and Extra Bytes, is now the only remaining suspect and is untested.
+
+
+Run 5 — 2026-08-05 — the 10 missing points, diagnosed
+----------------------------------------------------
+
+DIAGNOSIS: NONDETERMINISTIC POINT LOSS IN copc-rs 0.5.0
+
+    The missing points are NOT a boundary condition and NOT duplicates. All ten are
+    interior and unique; seven cluster inside one ~14 cm x 1 cm patch, the densest
+    spot in the tile.
+
+    The first hypothesis — a leaf at maximum octree depth overflowing its capacity —
+    was WRONG, though it briefly looked right. Sweeping the node size:
+
+        max_node        points lost     lod_refine
+        automatic (-1)       10            15,421
+        5,000                 6             5,694
+        20,000                0            30,929
+        50,000                5            65,836
+        100,000               0         (tree too shallow to test)
+
+    That is not a capacity threshold; it is noise. Confirmed by building the SAME
+    input with the SAME settings three times:
+
+        run 1: 5 points lost
+        run 2: 0 points lost
+        run 3: 4 points lost
+
+    copc-rs's writer drops points nondeterministically. `max_node = 100_000` giving
+    zero in run 4 was luck, not a fix.
+
+    ACTION TAKEN: `build_copc` now reopens the artifact, compares the header point
+    count against the input, and REFUSES rather than returning a short baseline. The
+    arm then reports unavailable-with-reason, which is visible, instead of quietly
+    supplying a wrong number. This is `[[RFC-0002:C-ROUNDTRIP]]` 3's refusal
+    discipline applied to the harness itself.
+
+    Not yet done: reporting this upstream to copc-rs, and finding whether the loss is
+    concurrency-related.
+
+CORRECTION TO RUN 4 — THE 83x FIGURE WAS MEASURED ON A DEFECTIVE BUILD
+
+    Run 4 reported COPC returning 15,421 rows against 1,285,640 flat, an 83x
+    reduction. That was measured with automatic node sizing — the configuration that
+    loses points AND produces a deeper tree than a lossless build does.
+
+    On a build that passed the losslessness check (max_node = 20,000):
+
+        flat arms (LAZ, Parquet, Vortex)   1,285,640 rows
+        COPC                                  30,929 rows      41.6x fewer
+
+    41.6x, not 83x. THIS IS THE NUMBER TO BEAT, and it is still a large number: two
+    orders of magnitude of the flat arms' work avoided, and the only capability in the
+    benchmark that no flat format can offer at all.
+
+    Caveat, and it is a real one: the accompanying strict-subset test FAILS at
+    max_node = 20,000, meaning a level-3 prefix is not a proper subset of the full
+    window at that depth. The reduction is real but the level structure is not yet
+    fully understood, so 41.6x should be treated as indicative until that test passes.
+    It is marked #[ignore] with the reason rather than deleted.
+
+SUITE
+
+    crates/vopc-bench/tests/copc.rs now pins:
+      - a COPC build is lossless OR refuses, never silently short   [passing]
+      - the hierarchy beats flat refinement by >10x                 [passing]
+      - a level prefix is a strict subset of full detail            [ignored, open]

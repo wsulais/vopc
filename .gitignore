@@ -1,0 +1,20 @@
+# govctl local state
+.govctl.lock
+.govctl/
+
+# Rust
+target/
+**/target/
+
+# devenv / direnv
+.devenv/
+.direnv/
+
+# Benchmark artifacts. Inputs live under /tank and are never copied in; outputs
+# are regenerable and large. EVIDENCE.txt is committed, the files it describes
+# are not.
+*.vortex
+*.copc.laz
+*.laz
+*.las
+*.crate

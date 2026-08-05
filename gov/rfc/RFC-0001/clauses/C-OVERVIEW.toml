@@ -1,0 +1,39 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-OVERVIEW"
+title = "Overview"
+kind = "informative"
+status = "active"
+
+[content]
+text = """
+This RFC specifies how rows in a Vortex file are ordered so that spatial range
+queries prune, and how a level-of-detail hierarchy is expressed without storing
+an index structure. It is deliberately geometry-agnostic: nothing here is
+specific to point clouds, and the same ordering serves extended geometries with
+only a change in what `level` means.
+
+**Scope.** The sort order and its guarantees; the two ordering columns; the
+file-level metadata segment that declares the index and its per-level summary;
+what a reader must verify before trusting that declaration; how levels are
+assigned to geometries that occupy more than one position; and an optional
+conformance level for files whose partition boundaries align to cell boundaries.
+
+**Not in scope.** The attribute vocabulary for point clouds — the mapping of
+LAS/LAZ fields to columns and their quantisation — is specified separately, as
+is coordinate reference system transformation. This RFC requires a coordinate
+reference system to be *named* in the declaration but says nothing about
+converting between them.
+
+**Why it exists.** Vortex prunes chunks by evaluating a falsification predicate
+against per-zone statistics, which means an ordinary range predicate on a column
+already prunes without any new statistic, reader or format change. What is
+missing is a reason for spatially adjacent rows to be *stored* adjacently, so
+that pruning is effective, and a declaration that tells a client what a level
+selection will cost it. Both are conventions rather than mechanisms, which is why
+this specification adds no format extension.
+
+**Conformance in one sentence.** A conforming file is an ordinary Vortex file
+that a reader knowing nothing of this RFC reads correctly and completely; the
+declaration only lets an aware reader read *less*."""

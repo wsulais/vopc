@@ -1,0 +1,73 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-PROFILE-DECLARE"
+title = "Profile declaration"
+kind = "normative"
+status = "active"
+
+[content]
+text = """
+Three clauses in this document say "the declaration" without defining one.
+`[[RFC-0001:C-DECLARE]]` specifies a declaration, but it is exhaustively enumerated
+and item 7 fences it against carrying anything else — so a reader following the
+definite article lands somewhere that has no room for a coordinate scale or an Extra
+Bytes descriptor. Without a carrier of its own, this profile is unimplementable.
+
+#### Schema version 1 (normative)
+
+```json
+{
+  "version": 1,
+  "source": {
+    "point_data_record_format": 7,
+    "las_version": "1.4",
+    "gps_time_representation": "adjusted_standard",
+    "scale": [0.01, 0.01, 0.01],
+    "offset": [0.0, 0.0, 0.0]
+  },
+  "extra_bytes": [
+    {"name": "tree_id", "column": "tree_id", "data_type": 5,
+     "scale": null, "offset": null, "no_data": null}
+  ],
+  "regenerable": true,
+  "preserved": {"header": "<base64>", "vlrs": "<base64>", "evlrs": "<base64>"}
+}
+```
+
+1. A conforming file MUST carry this profile's declaration in a file-level metadata
+   segment under the key `io.geovortex.vopc`, holding UTF-8 JSON conforming to the
+   schema above.
+   - This segment MUST be distinct from the index declaration of
+     `[[RFC-0001:C-DECLARE]]` 1, and neither MUST restate a fact carried by the other.
+   - A reader encountering an unrecognised `version` MUST treat this declaration as
+     absent, and MUST then treat the file as carrying no LAS provenance.
+2. The declaration MUST identify the source point data record format and LAS version.
+3. The declaration MUST carry the per-axis coordinate scale and offset.
+   - These are what make `C-ROUNDTRIP` 3's recovery check computable, and what a
+     regenerating writer needs to reconstruct the stored integers.
+4. The declaration MUST carry, for each Extra Bytes attribute, the descriptor's
+   name, the column it was written to, its declared data type, and its scale, offset
+   and no-data value where present.
+   - Where a descriptor's name collided and was renamed per `C-EXTRABYTES` 1, the
+     column name recorded here MUST be the name actually used.
+5. The declaration MUST state whether the file claims regenerability per
+   `C-ROUNDTRIP` 1.
+6. Where regenerability is claimed, the declaration MUST carry the preserved public
+   header block, variable-length records and extended variable-length records.
+
+#### Rationale
+
+Splitting this from the index declaration rather than extending it is what keeps
+`[[RFC-0001]]` proposable on its own. That document is geometry-agnostic and is the
+half that could reasonably be offered upstream; folding LAS scale factors and Extra
+Bytes descriptors into its metadata key would make it a point-cloud specification
+wearing a general one's title. Two keys cost nothing — the host permits sixteen
+metadata segments — and the cost of conflating them would be paid every time someone
+read the general document and found lidar in it.
+
+Item (1)'s rule that an unrecognised version means "no LAS provenance" rather than
+"unreadable file" follows the same reasoning as `[[RFC-0001:C-VERIFY]]` 4: a reader
+that cannot interpret a profile declaration can still read every column in the file
+perfectly well. What it must not do is claim the file regenerates something it cannot
+verify."""

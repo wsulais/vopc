@@ -1,0 +1,77 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-ALIGN"
+title = "Cell-aligned partitioning"
+kind = "normative"
+status = "active"
+
+[content]
+text = """
+Everything required so far is satisfiable by an unmodified host writer, which
+partitions on a fixed row stride and a byte-size target and therefore places its
+boundaries with no regard for cell boundaries. Rows arriving in the order `C-ORDER`
+requires still cluster spatially within each partition, so pruning works; the
+boundaries are simply not cell boundaries. A file may do better, and some consumers
+can exploit it — but only if the improvement is declared, because a consumer that
+assumes an alignment the file does not have will prune away rows it needed.
+
+1. Cell-aligned partitioning is OPTIONAL.
+   - A file that does not declare it per `C-DECLARE` 5 MUST NOT be assumed to have
+     it, whatever its boundaries happen to be.
+   - A writer MAY produce a conforming file with no alignment whatsoever.
+2. A file declaring alignment at level k MUST satisfy it exactly, at the unit its
+   declaration names.
+   - The declaration MUST state whether the claim binds partitions or zones, as
+     defined in `C-TERMS` 1 and 2.
+   - A unit of the named kind MUST NOT contain rows belonging to two different cells
+     at level k.
+   - A unit of the named kind MUST NOT contain rows belonging to two different
+     levels.
+   - A cell whose rows exceed one unit MAY span several units, and the final unit of
+     each level MAY be short.
+3. A reader MUST verify a declared alignment claim before relying on it, and MUST
+   fail the read when the claim does not hold, per `C-VERIFY` 1.
+   - The check MUST compare the level-k key prefix of each unit's Morton minimum
+     against that of its maximum, per `C-KEY` 3.
+   - The check MUST be linear in the number of units and independent of the number
+     of rows, and a reader MUST be able to report the number of units it examined.
+4. A reader that ignores the declared alignment MUST remain correct.
+   - Alignment governs how much data is read, never which rows are returned.
+
+#### Note (substrate)
+
+A claim binding *zones* is verifiable from statistics the host already carries, but
+a host that fixes one zone length for a whole layout cannot place zone boundaries on
+cells, whose populations vary with density. A claim binding *partitions* is
+achievable, because partitions may vary in length, but is verifiable only where the
+host carries per-partition statistics. Where neither holds, this conformance level
+cannot be claimed — which is a statement about a host, not a defect in a file, and is
+why item 2 makes the unit part of the claim rather than assuming one.
+
+#### Rationale
+
+Item (2)'s insistence on exactness rather than best effort is the point of making
+this a declared level. An approximately aligned file is worse than an unaligned one:
+unaligned, a consumer reads a unit, filters it and gets the right answer;
+approximately aligned, a consumer told that units correspond to cells may skip one on
+the strength of its cell identity and silently lose the rows that leaked across the
+boundary. There is no useful middle position, so the specification offers none.
+
+Requiring the unit to be named is what stops this clause from being unimplementable.
+The three units along the row axis differ in exactly the two properties alignment
+needs — whether they can vary in length, and whether they carry statistics — so a
+claim that does not say which unit it binds cannot be checked at all. Naming it also
+lets the same clause serve a host that grows per-partition statistics later without
+being rewritten.
+
+The level-homogeneity requirement in (2) is what makes the item-3 check meaningful.
+Without it, a unit spanning a level boundary contains keys from two levels whose
+prefixes are unrelated, and the minimum-versus-maximum prefix comparison would fail
+on a file that is correctly aligned within each level.
+
+Whether alignment earns its cost at all is currently unmeasured, and this clause
+takes no position on it. Achieving it requires a write path that forgoes the
+byte-size coalescing an unmodified writer applies, which trades pruning precision
+against read amortisation in a way that depends on query shape and on how uneven the
+data's density is."""

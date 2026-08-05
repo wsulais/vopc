@@ -1,0 +1,64 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-EXTRABYTES"
+title = "Extra Bytes"
+kind = "normative"
+status = "active"
+
+[content]
+text = """
+Extra Bytes are where LAZ is weakest and a columnar format is strongest. LAZ has
+no specialised encoder for them and falls back to per-byte context coding, so a
+survey carrying five derived per-point attributes pays close to raw size for the
+part of the record most likely to be the subject of an analytical query. The
+descriptors that define those attributes live in a variable-length record, which
+means a naive conversion loses the names and types and leaves an anonymous byte
+blob.
+
+1. Each Extra Bytes descriptor MUST become one column, typed from the
+   descriptor's declared data type.
+   - The column MUST be named from the descriptor's name field.
+   - A descriptor declaring an array or a deprecated multi-value type MUST become
+     one column per element, and the naming used MUST be declared.
+   - Undocumented Extra Bytes — payload present with no descriptor — MUST be
+     preserved as an opaque byte column rather than discarded.
+2. The descriptor's scale and offset, where present, MUST be preserved rather
+   than applied.
+   - The stored column MUST hold the raw value, and the scale and offset MUST be
+     carried per `C-ROUNDTRIP` 2.
+   - A reader presenting a scaled value to a caller MUST apply them, so that
+     preservation is a storage decision rather than a change to the attribute's
+     meaning.
+3. The descriptor's no-data value, where present, MUST be preserved and MUST NOT
+   be converted into a null.
+4. Extra Bytes columns MUST be ordinary columns of the table, indistinguishable
+   at read time from the fixed point-record columns of `C-ATTRS`.
+   - A query MUST be able to project, filter and aggregate an Extra Bytes column
+     without reading any other column.
+
+#### Rationale
+
+Item (2) is the least obvious and the most important for correctness. LAS lets a
+descriptor declare a scale and offset that map a stored integer onto a real
+value, exactly as the point record's coordinates do. Applying them on write turns
+a compact integer into a float and destroys the property that made the attribute
+cheap; worse, it makes the round-trip inexact for the same reason the coordinate
+case is delicate. Keeping the raw value and carrying the transform means the
+column compresses as the integer it is, and the original bytes are recoverable.
+Requiring readers to apply the transform when presenting a value keeps this from
+becoming a semantic change that every consumer must know about.
+
+Item (3) exists because the obvious modernisation is wrong. A no-data sentinel
+looks like a null and converting it to one would be tidier, but LAS's sentinel is
+a distinguished value within the attribute's own domain, and a file that
+converted it could not say afterwards which points were sentinel and which were
+genuinely absent. It would also make the column nullable, against `C-ATTRS` 4.
+
+Item (4) is the clause's real payoff and is stated as an obligation because it is
+the thing most likely to be quietly violated by an implementation that treats
+Extra Bytes as a secondary concern — bundling them into one struct, or one blob,
+to avoid managing a variable number of columns. Doing so would reproduce LAZ's
+weakness in a format chosen to fix it: the case that motivates this profile is a
+histogram over a single segmentation label reading four bytes per point instead
+of the fifty-six that a record-oriented format must decode."""

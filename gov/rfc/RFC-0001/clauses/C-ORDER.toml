@@ -1,0 +1,99 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-ORDER"
+title = "Row ordering"
+kind = "normative"
+status = "active"
+
+[content]
+text = """
+An ordering that is not total, or that duplicates rows across levels, breaks two
+things at once: range predicates stop pruning because adjacent values are not
+adjacent on disk, and an unfiltered scan stops being a faithful enumeration of
+the data because rows appear more than once. The second failure is silent, which
+is what makes it dangerous — a plain `SELECT count(*)` simply returns the wrong
+number.
+
+1. Rows MUST be stored in ascending order of `level`, and within equal `level`
+   in ascending order of Morton code.
+   - Rows with equal `level` and equal Morton code MAY appear in any relative
+     order.
+   - The order MUST be total over the whole file. It MUST NOT restart,
+     interleave or reverse across chunk, zone or layout-node boundaries.
+2. Every row MUST appear exactly once in the file.
+   - A row MUST NOT be stored at more than one level. Levels partition the rows;
+     they do not resample them.
+   - The union of all levels MUST therefore be the complete record set, so an
+     unfiltered scan by a reader that knows nothing of this RFC returns every row
+     exactly once.
+3. Level MUST be assigned so that the rows with `level <= k`, for every k
+   present, sample the whole declared extent rather than a subregion of it.
+   - Density MAY vary across the extent, and will, because levels partition
+     rather than resample: a dense region saturates shallow levels while a sparse
+     region may be exhausted by them.
+   - The observable form is the per-level bounding boxes of `C-DECLARE` 2, compared
+     against each other rather than against the declared extent: on every axis, the
+     level-0 bounding box MUST reach within one level-1 cell edge of the union of
+     the per-level bounding boxes over all levels.
+   - This is a coverage obligation over the *data*, not an occupancy obligation
+     over the declared extent. A finite point set never fills its grid, so
+     comparing against the extent would fail every real file.
+4. The level-assignment procedure is not specified. A writer MAY use any
+   procedure, including any node capacity and any overflow rule, provided the
+   result satisfies (2) and (3) and is declared per `C-DECLARE` 2.
+5. The rows a query returns MUST NOT depend on whether the obligations in this
+   clause hold, except that a reader detecting a violation MUST fail the read per
+   `C-VERIFY` 1.
+   - The ordering governs how much data is read, never which rows are returned. A
+     file that violates this clause and is not detected is slow, not wrong.
+   - This obligation is about the set of rows returned, not their sequence: a
+     differently ordered file returns the same rows in a different order.
+
+#### Rationale
+
+Item (2) is the load-bearing one and the easiest to get backwards. A tile
+pyramid resamples: it stores a decimated copy of a region at each zoom, so the
+same feature exists many times and a full enumeration must pick exactly one copy.
+An octree with a per-node capacity and descend-on-overflow does not resample —
+each row is inserted once and lives in exactly one node. That is why the sort key
+here is simultaneously a level-of-detail pyramid and a complete, duplicate-free
+enumeration, and why no reader modification is needed for a correct scan. The
+requirement to store each row once is not an optimisation; it is what makes an
+unmodified query engine correct against these files.
+
+Item (3) is stated as a semantic property but verified indirectly, because the
+property itself is not cheaply checkable: confirming that a level samples the whole
+extent means examining that level's rows. Delegating to the declared per-level
+bounding boxes turns it into arithmetic over a handful of declared values, and
+`C-VERIFY` 2 makes that comparison mandatory.
+
+The comparison is deliberately against the union of the per-level boxes — the
+data's own footprint — rather than against the declared extent. The extent is a
+grid sized to the key's bit allocation, and a finite point set occupies a strict
+subregion of it essentially always, so an extent-relative test would fail every
+conforming file ever written. What the obligation actually needs to catch is a
+level-0 that clusters in one corner of the data, and a footprint-relative test
+catches exactly that. The one-cell tolerance absorbs the case where a shallow level
+holds too few points to reach the outermost cells.
+
+Item (4) refuses to pin the procedure deliberately. Pinning it would make level
+numbers comparable across files from different writers, which sounds valuable
+until the anisotropic and two-dimensional-degenerate cases are considered: with a
+per-axis bit allocation there is no single cell-size-per-level scalar to agree on,
+so cross-file comparability would be false comfort. The declaration carries
+measured per-level figures instead, which are comparable precisely because they
+are measured rather than derived.
+
+Item (5) separates correctness from performance on purpose, so that the ordering
+is never load-bearing for *which rows* a query yields. Its exception is not a
+weakening: a reader that has detected a violation knows the file is malformed, and
+`C-VERIFY` 1 requires it to say so rather than serve results from a file whose
+declaration it has just proved false. It also makes the specification safe to adopt
+incrementally: a writer that gets the ordering wrong produces a file that reads
+correctly and prunes badly, which is a performance regression rather than data
+loss.
+
+Why level-major ordering is preferable to Morton-major, given that it costs a
+small window at full detail one scattered read per level, is a comparative
+question argued in the accompanying architecture decision rather than here."""

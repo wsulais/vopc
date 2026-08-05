@@ -1,0 +1,148 @@
+#:schema ../schema/adr.schema.json
+
+[govctl]
+id = "ADR-0001"
+title = "Level-major ordering, accepting scattered reads at full detail"
+status = "accepted"
+date = "2026-08-05"
+refs = [
+    "RFC-0001:C-ORDER",
+    "RFC-0001:C-COLUMNS",
+    "RFC-0001:C-VERIFY",
+    "ADR-0002",
+]
+tags = [
+    "architecture",
+    "spatial-index",
+    "level-of-detail",
+    "performance",
+]
+
+[content]
+context = """
+The file has one physical row order and two consumers that want different ones.
+
+A viewport consumer wants a level-of-detail prefix: give me a coarse sample of
+everything, then refine. That is served by ordering level-major — all of level 0,
+then all of level 1 — because "coarse sample of everything" is then a contiguous
+range of rows and a `level <= k` predicate is a prefix scan.
+
+An interactive consumer inspecting one small area at full resolution wants
+spatial locality to dominate: give me every point near here, at every level, as
+one sequential read. That is served by ordering Morton-major — sort by position
+first and by level only to break ties — because all levels for a given cell then
+sit adjacent.
+
+These orders are incompatible, and the choice is made once per file because it is
+the file's physical layout. It cannot be varied per query.
+
+The cost of choosing level-major is concrete, and is best stated as a ratio rather
+than a count. A rectangular window is not one contiguous Morton interval — it
+decomposes into a number of disjoint intervals that grows with the window's
+perimeter in cell units — so Morton-major costs roughly one read per interval, and
+level-major costs that many *per level*. For a file of depth L the penalty is
+therefore approximately L times the reads, whatever the window's shape.
+
+Fixed-stride zones compound it at depth: every read is rounded up to whole zones
+regardless of where cells fall, so at deep levels a handful of wanted rows still
+costs a full zone."""
+decision = """
+Order rows level-major: ascending `level`, then ascending Morton code within a
+level. Accept that a small window at full detail costs approximately one
+uncoalescable read per level.
+
+The obligations are written in [[RFC-0001:C-ORDER]] (1) and
+[[RFC-0001:C-COLUMNS]]; this ADR records only *why*."""
+consequences = """
+### Positive
+
+- A `level <= k` predicate is a prefix of the file, so a viewport read is one
+  contiguous range intersected with a spatial filter, and pruning on the level
+  column alone eliminates the tail of the file before any coordinate is examined.
+- The level-of-detail story needs no reader support: the prefix property is what
+  makes an ordinary SQL predicate behave like a hierarchy descent.
+- The ordering is verifiable from per-zone statistics rather than by scanning,
+  which is what makes [[RFC-0001:C-VERIFY]] (2) affordable — though only to zone
+  granularity: the check does not establish order *within* a zone.
+
+### Negative
+
+- A small window at full resolution pays approximately L times the reads a
+  Morton-major file would, for a file of depth L, and they cannot be coalesced
+  across levels. This is the accepted cost and it is real: it is the single query
+  shape where a Morton-major file would be decisively faster.
+- Fixed-stride zones round every deep-level read up to a whole zone, so the
+  amplification at depth is worse than the interval arithmetic alone suggests.
+- The penalty grows with depth, so files with many levels suffer more, which puts
+  a practical ceiling on level count that this ADR does not quantify.
+- Deep-level reads are the ones a full-detail inspection wants, and they are the
+  ones sitting furthest into the file.
+
+### Neutral
+
+- COPC pays the same cost for the same reason: its hierarchy is also traversed
+  level by level, so a full-detail window fetches one node per level. Choosing
+  level-major does not put these files at a disadvantage against the format they
+  are being compared to.
+- The alternative remains available for a *second* artifact, should anyone later
+  decide the two-consumer problem is better solved with two files. That decision
+  is argued separately.
+
+### Reversal cost
+
+High in the direction that matters. Changing the order invalidates every file
+written under the old one — there is no in-place migration, only a rewrite, and a
+rewrite of a point cloud is an external sort over the whole dataset. Low in the
+other direction only in the trivial sense that a new writer can start producing
+Morton-major files at any time; the corpus already written does not follow."""
+
+[[content.alternatives]]
+text = "Level-major ordering: ascending level, then ascending Morton code within a level."
+status = "accepted"
+pros = [
+    "A 'level <= k' predicate is a prefix of the file, so a viewport read is one contiguous range.",
+    "The level column's per-zone minima and maxima prune the tail of the file before any coordinate is examined.",
+    "Needs no reader support: an ordinary SQL predicate behaves like a hierarchy descent.",
+]
+cons = [
+    "A small window at full resolution touches one uncoalescable row range per level.",
+    "The penalty grows with level count, putting an unquantified practical ceiling on depth.",
+]
+
+[[content.alternatives]]
+text = "Morton-major ordering: sort by position, using level only as a tie-break."
+status = "rejected"
+pros = [
+    "A small window at full resolution becomes one sequential read instead of one per level.",
+    "Spatial locality is maximal, so coordinate-column zone statistics are as tight as an ordering can make them.",
+]
+cons = [
+    "A 'level <= k' predicate stops being a prefix and becomes a scattered filter over the whole file.",
+    "Level pruning degrades from an exact prefix cut to a probabilistic zone filter: shallow levels are smeared across many zones, and those are exactly the rows a viewport wants.",
+]
+rejection_reason = "It destroys the level-of-detail mechanism to optimise one query shape. Under Morton-major ordering the level column's zone statistics become useless, which is exactly the property that lets an unmodified query engine serve a viewport read; recovering it would require the custom reader this design exists to avoid."
+
+[[content.alternatives]]
+text = "Store both orderings, as two row-group ranges or two files."
+status = "rejected"
+pros = ["Each consumer gets its optimal layout with no compromise."]
+cons = [
+    "Doubles storage for the coordinate columns, which are the bulk of a point cloud.",
+    "Reintroduces the duplication that partition-not-resample was chosen to avoid, so an unfiltered scan must know which copy to read.",
+]
+rejection_reason = "It is the two-artifact answer wearing one file's clothing, argued properly in [[ADR-0002]], and it forfeits the property that makes these files safe for an unaware reader: a plain scan would return every point twice."
+
+[[content.alternatives]]
+text = "Shallow-prefix hybrid: sort levels 0..k as (level, morton) and levels below k as (morton, level)."
+status = "rejected"
+pros = [
+    "Keeps the prefix scan for the viewport, since shallow levels hold a small minority of rows in a capacity-based octree.",
+    "Makes the deep tail contiguous per Morton range, which is what a full-detail window actually reads.",
+    "Stores every row exactly once, so unlike storing both orderings it does not violate the exactly-once obligation.",
+]
+cons = [
+    "Two ordering regimes in one file, so every reader and every verification check has to know where k falls.",
+    "k becomes a tuning parameter with no principled default, and a wrong k degrades both access patterns at once.",
+    "The declared per-level table and the monotonicity checks both need a special case at the regime boundary.",
+]
+rejection_reason = "This is the genuine have-both design point and it was not considered when the decision was first taken. It is rejected for now on complexity rather than on principle: it doubles the ordering rules a reader must implement and introduces a tuning parameter the benchmark has no basis to set. It should be reconsidered if arm 4a shows the full-detail window cost is material, since it is the only option that addresses that cost without a second artifact."

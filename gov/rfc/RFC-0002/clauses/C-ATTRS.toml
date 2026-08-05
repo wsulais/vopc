@@ -1,0 +1,103 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-ATTRS"
+title = "Attribute vocabulary"
+kind = "normative"
+status = "active"
+
+[content]
+text = """
+LAS packs a point record for compactness on disk: four-bit return counters share a
+byte, four one-bit classification flags share a nibble, and a reader must mask and
+shift to ask "is this point withheld?". Carried into a columnar file unchanged,
+that packing defeats the two things columnar storage is for — a packed byte has no
+useful per-zone minimum or maximum, so no predicate on it can prune, and a
+low-cardinality flag that would run-length encode almost to nothing instead
+inherits the entropy of the unrelated fields sharing its byte.
+
+#### Model sketch
+
+```
+position          vortex.geo.point <x, y, z> f64      (per [[RFC-0001:C-COLUMNS]] 3)
+level             u8                                  (per [[RFC-0001:C-COLUMNS]] 1)
+morton            u64                                 (per [[RFC-0001:C-COLUMNS]] 1)
+intensity         u16
+returns           Struct<number u8, count u8>
+classification    u8
+flags             Struct<synthetic bool, key_point bool, withheld bool, overlap bool>
+scan              Struct<angle i16, direction_positive bool,
+                         edge_of_flight_line bool, channel u8>
+user_data         u8
+point_source_id   u16
+gps_time          f64
+color             Struct<red u16, green u16, blue u16>
+```
+
+1. This profile applies to point data record formats 6, 7 and 8, and a converter
+   encountering any other format MUST refuse rather than convert.
+   - Formats 0-5 carry scan angle as a signed byte in whole degrees, have no
+     overlap flag and no scanner channel, so the columns below cannot represent
+     them.
+   - Formats 4, 5, 9 and 10 carry waveform fields for which this profile defines no
+     columns.
+   - The refusal MUST name the unsupported format. Extending coverage is a later
+     revision, not an implementation liberty.
+2. Every field of the source point record MUST be represented, and MUST be
+   represented in its decoded form rather than as the byte that carried it.
+   - A bit-packed field MUST become its own typed column or struct field.
+   - A single-bit field MUST be a boolean, not an integer holding 0 or 1.
+   - A field MUST NOT be omitted on the grounds that it is unused in a particular
+     dataset.
+3. Related fields MUST be grouped into struct columns as shown in the model
+   sketch, and MUST NOT be flattened into independently named top-level columns.
+   - `returns` carries return number and total return count.
+   - `flags` carries the four classification flags.
+   - `scan` carries scan angle, scan direction, edge-of-flight-line and scanner
+     channel.
+   - `color` carries the three colour channels, and MUST be present if and only if
+     the source point format carries colour, and `color.nir` MUST be present if and
+     only if the source point format carries a near-infrared channel.
+4. Column types MUST be the smallest type that represents the field's full
+   declared range without loss.
+   - `scan.angle` MUST be a signed 16-bit integer in the source format's units,
+     and MUST NOT be converted to degrees.
+   - `gps_time` MUST be a 64-bit float, and its interpretation — adjusted standard
+     GPS time or GPS week time — MUST be preserved per `C-ROUNDTRIP` 2.
+5. Columns MUST be non-nullable.
+   - LAS has no null; a value that is absent in the source is absent for every
+     point, and is handled by omitting the column per (3)'s colour rule rather
+     than by nulling it.
+
+#### Rationale
+
+Item (3) is the one that could reasonably have gone the other way, and grouping
+wins for a specific reason rather than tidiness. Struct columns in the host are
+shredded into one layout child per field and expressions are partitioned per
+field, so `scan.angle` is projected and pruned exactly as a top-level column
+would be — grouping costs nothing at read time. What it buys is that the schema
+says which fields belong together, so a consumer reading `flags` gets the four
+things LAS considered one concept, and a future point format that adds a fifth
+flag extends a struct instead of adding a stray top-level name. Flattening would
+have produced fifteen sibling columns whose relationships exist only in prose.
+
+The prohibition in (2) on carrying packed bytes through is where most of the
+compression argument lives. Separated, `flags.withheld` is a boolean that is
+false for very nearly every point in a typical survey and run-length encodes to
+almost nothing; packed, it shares a byte with the scanner channel and the scan
+direction, and the byte's entropy is the sum of all of them. The same applies to
+`returns`: return number and count are each small and highly repetitive, and are
+individually compressible in a way their shared byte is not. This is the
+mechanism by which a columnar layout beats LAZ on attributes, and packing it away
+would forfeit it while still paying columnar's per-column overhead.
+
+Item (4)'s refusal to convert scan angle to degrees is a losslessness
+requirement wearing a typing costume. The source stores a signed integer count of
+0.006-degree units; converting to a float on write and back on read is a
+round-trip through a representation that cannot hold every source value exactly,
+and it would put a lossy step in the middle of a profile whose defining claim is
+that it has none.
+
+Item (5) records that nullability is not free: a nullable column carries a
+validity buffer that LAS data can never make use of. Making colour presence a
+schema question rather than a per-point one keeps the cost off every other file."""
