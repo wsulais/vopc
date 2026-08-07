@@ -20,6 +20,7 @@ use vopc_bench::arm::QueryCase;
 use vopc_bench::arms::vopc::VopcArm;
 use vopc_bench::arms::vortex::VortexArm;
 use vopc_bench::measure::Inputs;
+use vopc_bench::measure::build_primary;
 use vortex::VortexSessionDefault;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::session::VortexSession;
@@ -144,7 +145,7 @@ fn main() -> anyhow::Result<()> {
 
     let mut all: BTreeMap<&str, (BTreeMap<String, u64>, u64)> = BTreeMap::new();
     for (name, arm) in &arms {
-        let artifact = arm.build(&inputs.tile, dir.path()).context("building arm")?;
+        let artifact = build_primary(arm.as_ref(), &inputs).context("building arm")?;
         let sizes = field_sizes(&artifact.path)?;
         all.insert(name, (sizes, artifact.size.total));
     }

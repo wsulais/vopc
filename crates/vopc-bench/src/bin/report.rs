@@ -17,6 +17,7 @@ use vopc_bench::DEFAULT_WINDOW_FRACTION;
 use vopc_bench::centred_window;
 use vopc_bench::measure::CoordinateCostReport;
 use vopc_bench::measure::Inputs;
+use vopc_bench::measure::build_primary;
 
 #[derive(serde::Serialize)]
 struct ArmRow {
@@ -55,7 +56,7 @@ fn main() -> anyhow::Result<()> {
     let mut coordinate_cost = None;
 
     for arm in arms::registry() {
-        match arm.build(&inputs.tile, out_dir.path()) {
+        match build_primary(arm.as_ref(), &inputs) {
             Ok(artifact) => {
                 let results = arm.query(&artifact, window, DEFAULT_LEVEL).ok();
                 // The coordinate-cost question is only answerable for arms that expose a

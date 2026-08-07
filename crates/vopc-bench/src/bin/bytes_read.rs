@@ -32,6 +32,7 @@ use vopc_bench::arms::vopc::VopcArm;
 use vopc_bench::arms::vortex as arm3;
 use vopc_bench::centred_window;
 use vopc_bench::measure::Inputs;
+use vopc_bench::measure::build_primary;
 use vortex::array::expr::Expression;
 use vortex::array::expr::and;
 use vortex::array::expr::eq;
@@ -177,7 +178,7 @@ fn main() -> anyhow::Result<()> {
         Ok("int") => VopcArm::with_scaled_coords(),
         _ => VopcArm::default(),
     };
-    let artifact = arm.build(&inputs.tile, dir.path())?;
+    let artifact = build_primary(&arm, &inputs)?;
 
     let position = position_expr;
     let axis = |name: &str| get_item(name, ext_storage(position()));

@@ -579,6 +579,44 @@ impl Arm for VortexArm {
     }
 }
 
+/// Write a sequence of chunk arrays to a Vortex file without holding the file in memory.
+///
+/// `Arm::build` encodes into a `ByteBufferMut` and then dumps it to disk. That is fine for
+/// a tile and impossible for a survey: the OUTPUT alone for 177.8 M points is gigabytes,
+/// before counting the columns it was built from. This writes to the file as chunks arrive.
+///
+/// Chunks are taken from a bounded channel, so a slow writer blocks the ingest rather than
+/// letting it queue — which is what makes this out of core rather than merely chunked. The
+/// receive is blocking inside an async context, which is not elegant; it is correct here
+/// because this runtime drives nothing else and the producer is a separate OS thread.
+///
+/// # Errors
+/// Propagates IO and encoding failure, or an empty input.
+pub fn write_stream(
+    path: &std::path::Path,
+    rx: std::sync::mpsc::Receiver<ArrayRef>,
+) -> anyhow::Result<()> {
+    let session = session();
+    let rt = runtime()?;
+    rt.block_on(async {
+        // The stream needs its dtype up front, and the only honest source of it is the
+        // first chunk.
+        let first = rx.recv().map_err(|_| anyhow::anyhow!("source produced no chunks"))?;
+        let dtype = first.dtype().clone();
+        let chunks = std::iter::once(Ok(first)).chain(rx.into_iter().map(Ok));
+        let stream = ::vortex::array::stream::ArrayStreamAdapter::new(
+            dtype,
+            futures::stream::iter(chunks),
+        );
+        let file = tokio::fs::File::create(path)
+            .await
+            .with_context(|| format!("creating {}", path.display()))?;
+        write_options(&session).write(file, stream).await?;
+        anyhow::Ok(())
+    })
+    .context("writing vortex file")
+}
+
 /// An optional column by name; absent columns yield `None` rather than an error, so a
 /// file legitimately missing an Extra Bytes attribute reports zero rather than failing.
 pub fn field(s: &StructArray, name: &str) -> Option<ArrayRef> {

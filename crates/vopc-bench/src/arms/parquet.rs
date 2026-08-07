@@ -72,7 +72,15 @@ fn struct_field(name: &str, children: Vec<Field>) -> (Field, Fields) {
 /// Struct grouping is preserved because Parquet shreds struct fields into separate leaf
 /// columns, so `scan.angle` projects exactly as a top-level column would — the grouping
 /// costs nothing at read time and records which fields belong together.
-fn to_record_batch(c: &Columns) -> anyhow::Result<RecordBatch> {
+/// Build one Arrow record batch from a block of columns.
+///
+/// Public so that `bin/ingest` can drive the same conversion batch by batch for a survey
+/// too large to hold in memory. Both paths going through this function is what makes a
+/// streamed artifact comparable with one built in core.
+///
+/// # Errors
+/// Propagates Arrow construction failure.
+pub fn to_record_batch(c: &Columns) -> anyhow::Result<RecordBatch> {
     let mut fields: Vec<Field> = Vec::new();
     let mut arrays: Vec<ArrayRef> = Vec::new();
 

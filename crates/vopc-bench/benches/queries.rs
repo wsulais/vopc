@@ -69,6 +69,7 @@ use vopc_bench::DEFAULT_WINDOW_FRACTION;
 use vopc_bench::arm::Arm;
 use vopc_bench::arm::Artifact;
 use vopc_bench::arm::QueryCase;
+use vopc_bench::arm::QueryResults;
 use vopc_bench::arm::Window;
 use vopc_bench::arm::assert_agreement;
 use vopc_bench::arms;
@@ -113,9 +114,7 @@ fn build_and_agree(
 
     let reference = {
         let (arm, artifact) = &built[0];
-        let results = arm
-            .query(artifact, window, DEFAULT_LEVEL)
-            .expect("reference arm must answer the query set");
+        let results = results_by_case(arm.as_ref(), artifact, window);
         (arm.name(), results)
     };
     // A COPC built under `VOPC_BENCH_COPC_ALLOW_LOSS` is knowingly short a few points —
@@ -125,9 +124,7 @@ fn build_and_agree(
     // exemption is named, and it is announced every time it is used.
     let lossy_copc = std::env::var("VOPC_BENCH_COPC_ALLOW_LOSS").is_ok();
     for (arm, artifact) in built.iter().skip(1) {
-        let results = arm
-            .query(artifact, window, DEFAULT_LEVEL)
-            .expect("built arm must answer the query set");
+        let results = results_by_case(arm.as_ref(), artifact, window);
         if lossy_copc && arm.name() == "1-copc" {
             eprintln!(
                 "NOTE: {} is exempt from the agreement gate — it carries {} points against \
@@ -143,6 +140,38 @@ fn build_and_agree(
             .expect("arms must agree before timing is meaningful");
     }
     built
+}
+
+/// The result set an arm reports, assembled from its per-case paths.
+///
+/// The gate used to call [`Arm::query`], which answers everything in one pass over a table
+/// it materialises whole — about 46 GB for a 177.8 M-point survey, so the CHECK was what
+/// made the large tiles unmeasurable, not the measurement. Every `query_case` path streams
+/// its scan, so the same comparison can be assembled from them at any scale.
+///
+/// Two consequences, both deliberate. It costs one pass per case rather than one in total,
+/// which is paid once per run against cached artifacts. And `tree_id_max_bucket` has no
+/// case, so it stays zero on both sides and no longer contributes to the check — the
+/// distinct count still does.
+///
+/// A case an arm cannot answer counts as zero, exactly as `query` reported an absent
+/// column, so a tile missing an Extra Bytes attribute does not fail the gate.
+fn results_by_case(arm: &dyn Arm, artifact: &Artifact, window: Window) -> QueryResults {
+    let mut r = QueryResults::default();
+    for case in QueryCase::all() {
+        let n = arm.query_case(artifact, case, window, DEFAULT_LEVEL).unwrap_or(0);
+        match case {
+            QueryCase::FullScan => r.full_scan = n,
+            QueryCase::WindowLod => r.window_lod = n,
+            QueryCase::HeightBandZ => r.height_band = n,
+            QueryCase::HeightAboveGround => r.height_above_ground = n,
+            QueryCase::ClassificationGround => r.classification_ground = n,
+            QueryCase::Verticality => r.verticality_hits = n,
+            QueryCase::TreeIdHistogram => r.tree_id_distinct = n,
+            QueryCase::LodRefine => r.lod_refine = n,
+        }
+    }
+    r
 }
 
 /// Encode: source tile to each arm's format.

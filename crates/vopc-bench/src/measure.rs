@@ -362,9 +362,62 @@ pub fn tile_dir(root: &Path, tile: &Tile) -> io::Result<PathBuf> {
 /// This is for artifacts a measurement reads. It must not be used where the BUILD is what
 /// is being timed.
 ///
+/// # The cache is keyed by `arm.name()`
+///
+/// So the name must uniquely determine what the arm writes. Every arm in
+/// [`crate::arms::registry`] satisfies that, and the `with_cell_id`-style constructors take
+/// their name for exactly this reason. An ad-hoc variant that changes configuration WITHOUT
+/// changing its name — sweeping `VopcArm { chunk_rows, .. }` or `{ bits, .. }`, as
+/// `bin/field_sizes` does — would have every value of the sweep collide on one sidecar and
+/// silently receive the first one's artifact. Build those directly with [`crate::arm::Arm::build`].
+///
 /// # Errors
 /// Propagates the arm's build failure, or IO failure writing the sidecar.
 pub fn build_cached(
+    arm: &dyn crate::arm::Arm,
+    tile: &Tile,
+    root: &Path,
+) -> anyhow::Result<crate::arm::Artifact> {
+    build_cached_in(arm, tile, root)
+}
+
+/// Build one arm's artifact for the run's primary tile, reusing the shared cache.
+///
+/// The same naming constraint as [`build_cached`] applies.
+///
+/// # Errors
+/// Propagates the arm's build failure.
+pub fn build_primary(
+    arm: &dyn crate::arm::Arm,
+    inputs: &Inputs,
+) -> anyhow::Result<crate::arm::Artifact> {
+    build_cached(arm, &inputs.tiles[0], &artifact_root())
+}
+
+/// Record an artifact built outside the harness so the benchmark reuses it.
+///
+/// Writes exactly the sidecar [`build_cached`] would have written, with the same
+/// fingerprint, so an artifact produced out of core by `bin/ingest` is picked up by
+/// `cargo bench --bench queries` as though the harness had built it in core. Without this
+/// the harness would try to rebuild a 177.8 M-point survey in memory and die.
+///
+/// # Errors
+/// Propagates IO failure reading the source or writing the sidecar.
+pub fn record_prebuilt(
+    arm_name: &str,
+    tile: &Tile,
+    dir: &Path,
+    artifact: &crate::arm::Artifact,
+) -> anyhow::Result<()> {
+    let encoded = serde_json::to_vec_pretty(&CachedArtifact {
+        fingerprint: Fingerprint::of(arm_name, &tile.path)?,
+        artifact: artifact.clone(),
+    })?;
+    fs::write(dir.join(format!("{arm_name}.artifact.json")), encoded)?;
+    Ok(())
+}
+
+fn build_cached_in(
     arm: &dyn crate::arm::Arm,
     tile: &Tile,
     root: &Path,

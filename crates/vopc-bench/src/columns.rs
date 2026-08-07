@@ -251,7 +251,70 @@ impl Columns {
         let layout = ExtraLayout::from_header(reader.header())?;
         let n = usize::try_from(reader.header().number_of_points()).unwrap_or(usize::MAX);
         let data = reader.read_all().context("decoding LAZ point records")?;
+        Self::from_point_data(&data, transforms, &layout, n)
+    }
 
+    /// Decode a LAS or LAZ file in batches, without ever holding the whole file.
+    ///
+    /// [`Self::from_las`] calls `read_all`, which materialises every `las::Point` AND the
+    /// columns built from them at the same time. That was measured at 262 bytes per point
+    /// across a whole arm build, which puts a 177.8 M-point survey at ~46 GB — well past
+    /// this machine, and the reason the large blocks could not be measured at all. This
+    /// decodes `batch_rows` at a time into a reusable buffer and hands each batch to
+    /// `sink`, so peak memory is set by the batch rather than by the file.
+    ///
+    /// Both paths build their columns through the same function, so an arm sees identical
+    /// data whichever way it ingested — which is the only thing that makes a streamed
+    /// artifact comparable with an in-core one.
+    ///
+    /// See `docs/findings/out-of-core-ingest.md`.
+    ///
+    /// # Errors
+    /// Propagates IO, decode and unsupported-format failures, and anything `sink` returns.
+    pub fn stream_las(
+        path: &Path,
+        batch_rows: u64,
+        mut sink: impl FnMut(&Self) -> anyhow::Result<()>,
+    ) -> anyhow::Result<u64> {
+        let mut reader = las::Reader::from_path(path)
+            .with_context(|| format!("opening {}", path.display()))?;
+
+        let format = *reader.header().point_format();
+        anyhow::ensure!(
+            (6..=8).contains(&format.to_u8().unwrap_or(0)),
+            "point data record format {} is outside this profile, which covers formats \
+             6, 7 and 8; refusing rather than converting partially",
+            format.to_u8().unwrap_or(0)
+        );
+
+        let t = *reader.header().transforms();
+        let transforms =
+            [(t.x.scale, t.x.offset), (t.y.scale, t.y.offset), (t.z.scale, t.z.offset)];
+        let layout = ExtraLayout::from_header(reader.header())?;
+
+        let mut total = 0u64;
+        loop {
+            let data = reader
+                .read_points(batch_rows)
+                .context("decoding LAZ point records")?;
+            let n = data.len();
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            let batch = Self::from_point_data(&data, transforms, &layout, n)?;
+            sink(&batch)?;
+        }
+        Ok(total)
+    }
+
+    /// Build columns from an already-decoded block of point records.
+    fn from_point_data(
+        data: &las::PointData,
+        transforms: [(f64, f64); 3],
+        layout: &ExtraLayout,
+        n: usize,
+    ) -> anyhow::Result<Self> {
         let mut c = Self {
             x: Vec::with_capacity(n),
             y: Vec::with_capacity(n),
@@ -325,5 +388,47 @@ mod tests {
         assert!(!c.has_color());
         assert!(!c.has_gps_time());
         assert!(c.extra_column("tree_id").is_none());
+    }
+
+    /// Streaming must produce exactly what reading the whole file produces.
+    ///
+    /// This is the property that lets an artifact built out of core be compared against one
+    /// built in core. If the two ingests disagreed by even a row order, every size and
+    /// timing measured at scale would be against a different dataset from the ones measured
+    /// at small scale, and the scaling curve would be meaningless.
+    #[test]
+    fn streaming_ingest_matches_reading_the_whole_file() {
+        let Ok(inputs) = crate::measure::Inputs::discover() else {
+            eprintln!("skipping: benchmark tile absent");
+            return;
+        };
+        let whole = Columns::from_las(&inputs.tile).expect("whole-file ingest");
+
+        // A batch size that does not divide the point count, so the final short batch is
+        // exercised rather than assumed. `Columns` is deliberately not `Clone` — it is the
+        // large thing this whole exercise exists to avoid holding — so the batches are
+        // accumulated field by field rather than kept.
+        let (mut x, mut y, mut z) = (Vec::new(), Vec::new(), Vec::new());
+        let mut cls = Vec::new();
+        let mut batches = 0usize;
+        let mut transforms = None;
+        let total = Columns::stream_las(&inputs.tile, 100_003, |b| {
+            x.extend_from_slice(&b.x);
+            y.extend_from_slice(&b.y);
+            z.extend_from_slice(&b.z);
+            cls.extend_from_slice(&b.classification);
+            transforms.get_or_insert(b.transforms);
+            batches += 1;
+            Ok(())
+        })
+        .expect("streamed ingest");
+
+        assert_eq!(total as usize, whole.len(), "streaming lost or invented points");
+        assert!(batches > 1, "batch size must actually split this tile");
+        assert_eq!(x, whole.x, "x differs");
+        assert_eq!(y, whole.y, "y differs");
+        assert_eq!(z, whole.z, "z differs");
+        assert_eq!(cls, whole.classification, "classification differs");
+        assert_eq!(transforms, Some(whole.transforms), "transform differs");
     }
 }

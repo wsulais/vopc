@@ -2990,3 +2990,99 @@ STILL OUTSTANDING
     Four cases — height_above_ground, classification_ground, verticality, tree_id_histogram
     — remain unmeasured on b1, which carries no Extra Bytes columns. Their code paths were
     converted here but are exercised only by the aerial tile.
+
+
+Run 39 — 2026-08-07 — out-of-core ingest, and scaling to 177.8 M points
+-------------------------------------------------------------------------
+
+`Columns::stream_las` decodes a source in fixed-size batches through the same function
+`from_las` uses, so an artifact built out of core is comparable with one built in core.
+`bin/ingest` drives Parquet and unordered Vortex from it and writes into the benchmark's
+artifact cache with a matching sidecar, so `cargo bench` picks the result up unchanged.
+
+    ingest, 177,770,871 points          time     M pts/s    PEAK RSS
+      2-parquet                        64.7 s       2.75      650 MB
+      3-vortex                         49.6 s       3.58    1,091 MB
+
+    Verified before use: ingesting `s1.laz` in 100k batches and running the harness against
+    the result REUSED both artifacts and PASSED THE AGREEMENT GATE against the in-core LAZ
+    arm. A streamed artifact answers every query identically.
+
+A CORRECTION TO THE MEMORY LAW
+
+    Run 38's working figure of 262 B/point came from b2 and predicted 46.6 GB for this
+    survey. The in-core build actually peaked at 25.5 GB and SUCCEEDED — about 143 B/point.
+    The constant is dataset-dependent, not a property of the harness, and it was quoted with
+    more confidence than it had earned. b3 was predicted at 17.6 GB and measured 16.98, so
+    the law holds within a dataset and travels badly between them.
+
+    Out-of-core was therefore not strictly required for THIS file on THIS machine. What it
+    bought is a 39x lower peak (25.5 GB -> 650 MB) and a faster ingest, and it is still the
+    only route to the 1.13 G and 2.71 G-point blocks.
+
+DO QUERIES SCALE? YES, LINEARLY — ns PER POINT IS FLAT
+
+    b1/b2/b3 are the SAME 40 m x 40 m footprint at rising density (17.6 M, 42.1 M, 67.3 M);
+    the big survey is a different site, 2423 x 1151 m at far lower density. So this is two
+    scaling axes, not one, and they agree:
+
+        window_lod, ns/point        b1     b2     b3    big(10.1x b1)
+          2-parquet                9.5    7.3    7.3    5.5
+          3-vortex                 4.0    3.8    3.8    3.8
+          4a-ordering-only         0.3    0.2    0.2    0.2
+
+        full_scan, ns/point       27.5   24.6   24.7   24.4   (0-laz)
+          4a-int-coords            5.6    6.1    6.6    4.0
+
+    Across a 10x range in point count and a 1700x range in area, cost per point is flat.
+    Nothing here is superlinear. On b1->b3 the Vortex arms drift up about 15% on `full_scan`
+    (4.3-4.7x for 3.81x the points) while LAZ and Parquet hold at 3.4-3.6x; that is the only
+    departure from linearity in the table and it is small.
+
+    THE ADVANTAGE HOLDS OR WIDENS AT SCALE. Against Parquet on the big survey:
+    window_lod 0.04x, lod_refine 0.16x, full_scan 0.13x. Against LAZ, 44x on the windowed
+    cases. Nothing degraded by being ten times larger.
+
+AND FILE SIZE IS LINEAR IN POINTS BUT NOT PORTABLE BETWEEN DATASETS
+
+        bytes per point           b1     b2     b3    big     vs its own source
+          source LAZ/COPC       6.77   4.88   4.86   5.89      1.00x
+          2-parquet            13.52  10.61  11.10   6.01      1.02x
+          3-vortex             14.47  12.50  13.16   7.10      1.21x
+          4a-ordering-only     15.08  13.25  13.79   6.21      1.05x
+          4a-hilbert           13.83  12.35  12.77   6.39      1.08x
+          4a-int-coords        14.30  12.63  13.19   6.63      1.12x
+          4a-dup-axes          21.24  18.44  19.22   9.82      1.67x
+
+    B/point is constant within a dataset, so size scales linearly. But the RATIO TO SOURCE
+    collapses from 2.2-2.8x on the dense 40 m tiles to 1.05-1.12x on the real survey. The
+    tiles are 11k-42k points per square metre; the survey is 64. VOPC costs 5% over a COPC
+    of the same data at survey density, while answering a windowed query 44x faster than
+    LAZ — a far better trade than runs 19-28 suggested, because those all measured
+    pathologically dense extracts.
+
+    Hilbert is the smallest ordered arm on the dense tiles and Morton on the survey, by
+    2-3% either way. The curve is not the lever; the representation is.
+
+A DEFECT: `height_band_z` IS ABSOLUTE WHERE THE WINDOW IS RELATIVE
+
+    The case was SKIPPED on the big survey — "no arm answers height_band_z". `HEIGHT_BAND`
+    is the constant `(0.5, 1.5)` in metres. b1's z runs -1.75..4.17, so the band selects a
+    real slice; the survey's runs 541.60..549.90, an absolute elevation, so it selects
+    nothing at all.
+
+    `centred_window` derives the spatial window from the tile's own bounds. The height band
+    does not, so the two halves of the same harness disagree about whether a predicate is
+    relative to its input. It should be a fraction of the tile's z range. That changes what
+    the case means and would supersede every `height_band_z` figure in this file, so it is
+    recorded here and deliberately not applied mid-study.
+
+STILL OUT OF CORE ONLY FOR THE FLAT ARMS
+
+    `bin/ingest` covers Parquet and unordered Vortex. The VOPC arms need a global
+    level-major, curve-ordered row order, which out of core is a distribution sort: a
+    counting pass for occupancy, level assignment from it, partition by CURVE-KEY range,
+    sort within each partition, concatenate. Partitioning by key range rather than by Morton
+    specifically is what lets the same machinery serve Morton and Hilbert, so both remain
+    comparable on size and on queries. They were built in core here because 25.5 GB fitted;
+    at 1.13 G points they will not.
