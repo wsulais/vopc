@@ -3248,3 +3248,83 @@ THE FILE ITSELF CANNOT YET BE BENCHMARKED
       - 1.13 G POINTS. In core that is 160-300 GB at the rates run 39 measured. Only the
         streaming flat-arm path could touch it, and the VOPC arms still have no out-of-core
         ingest, so the arms that matter cannot be built at all.
+
+
+Run 42 — 2026-08-07 — no, and there is no lossless Timestamp unit for it
+--------------------------------------------------------------------------
+
+Asked whether `gps_time` is stored as a Vortex `Timestamp` with the largest losslessly
+representable unit. It is not: it is an `f64` primitive, and `[[RFC-0002:C-ATTRS]]` 4
+requires that. The question is whether it should be.
+
+FIRST, A CORRECTION TO RUN 41
+
+    Run 41 said "any fixed-tick integer encoding of this data is lossy" on the evidence
+    that values do not land on a decimal grid. That reasoning was wrong — landing on the
+    grid is not the test; round-tripping is, and a grid FINER than the f64 spacing round
+    trips fine. The conclusion happens to survive, but for a different and exact reason.
+
+    A first attempt to measure it was also wrong: testing `round(x/u)*u == x` in f64 is
+    meaningless for u = 1e-9, because x/u is 1.8e18 and past 2^53. It reported nanoseconds
+    lossless and microseconds lossy, both artifacts.
+
+THE EXACT ANSWER
+
+    In rational arithmetic, a sampled value is
+
+        x = 7472194552113191 / 2^22   exactly.
+
+    LAS stores GPS time as `f64`, so every value is a BINARY fraction — here an exact
+    multiple of 2^-22 s, since the ULP at 1.78e9 is 2^-22. Arrow and Vortex `Timestamp`
+    units are DECIMAL: s, ms, us, ns. A binary fraction is an integer number of
+    nanoseconds only when
+
+        k * 2^-22 / 10^-9 = k * 5^9 / 2^13   is an integer, i.e. k divisible by 8192,
+
+    which is 1 value in 8192. Measured: 2 of 20,000 exactly representable in ns, 1 in
+    100 ns, 1 in us, 0 in ms; 20,000 of 20,000 in ticks of 2^-22 s.
+
+    THERE IS NO LOSSLESS TIMESTAMP UNIT FOR THIS COLUMN. Not nanoseconds.
+
+AND EVERY INTEGER FORM IS LARGER THAN WHAT WE ALREADY DO
+
+        encoding                     exact?   bits   B/pt
+        Timestamp(ns)                  no       41   5.125
+        Timestamp(us)                  no       31   3.875
+        i64 ticks of 2^-22 s          YES       33   4.125
+        f64 through ALP, today        YES        —   3.781  (measured, Morton order)
+
+    ALP already beats every integer alternative available, because it recovers the binary
+    scale and the constant high bits at once. Converting the column to a `Timestamp` would
+    be lossy AND bigger. The instinct is sound and the arithmetic refuses it.
+
+BUT IT WOULD BE RIGHT ON A DIFFERENT FILE, AND THAT IS THE USEFUL PART
+
+    The decimal grid is unreachable here because of MAGNITUDE, not because of GPS time.
+
+        adjusted standard GPS time, ~1.78e9 s   ->  f64 ULP 238.42 ns
+        GPS week time,              <604800 s   ->  f64 ULP   0.12 ns
+
+    At week-time magnitudes the f64 grid is finer than a nanosecond, so an instrument
+    emitting exact microseconds would still be on the microsecond grid after the round trip
+    through `f64`. `Timestamp(us)` would then be lossless, 31 bits, and — far more
+    valuable — would collapse to very few distinct values per block, which is where RLE and
+    dictionary encodings win rather than the 3.875 B/pt a bare range bound suggests.
+
+    So this is a PER-FILE decision keyed on `gps_time_representation`, which
+    `[[RFC-0002:C-PROFILE-DECLARE]]` already carries. Any future clause permitting a
+    Timestamp column must condition on it and MUST verify representability rather than
+    assume it, because the same instrument writing the same times under the other
+    convention lands on the other side of this.
+
+A DATA-QUALITY DEFECT IN THE SOURCE
+
+    The file's global encoding is 0x0010: GPS time type bit 0 is CLEAR, which per the LAS
+    specification declares GPS WEEK TIME. Its values are ~1.781e9 s, and week time cannot
+    exceed 604800. The file mislabels its own GPS time representation.
+
+    That is exactly the field `[[RFC-0002:C-ROUNDTRIP]]` 2 requires to be preserved and
+    `C-PROFILE-DECLARE` requires to be recorded. A converter that believes the header will
+    record the wrong interpretation; one that believes the values will contradict the
+    source. Worth a refusal or at least a loud warning, and it is the second defect this
+    harness has found in someone else's writer.

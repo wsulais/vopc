@@ -77,6 +77,30 @@ pub struct Columns {
     /// storing a coordinate and storing an arithmetic result — and, on high-precision
     /// survey data, most of the file. See `EVIDENCE.txt` run 19.
     pub transforms: [(f64, f64); 3],
+    /// The source's LAS point data record format.
+    ///
+    /// Recorded rather than inferred because three columns' presence and one column's
+    /// UNITS depend on it: the legacy formats 0-3 carry `scan.angle` in whole degrees
+    /// where 6-8 carry 0.006-degree units, and have neither an overlap flag nor a scanner
+    /// channel. `[[RFC-0002:C-ATTRS]]` 1a makes each of those a schema question, and
+    /// `[[RFC-0002:C-PROFILE-DECLARE]]` requires the format in the declaration so a reader
+    /// can tell which unit it is holding.
+    pub source_format: u8,
+}
+
+/// Accept a source point format this profile covers, or refuse it by name.
+///
+/// Per `[[RFC-0002:C-ATTRS]]` 1: formats 0-3 and 6-8 are covered; 4, 5, 9 and 10 carry
+/// waveform fields for which no columns are defined.
+fn check_format(header: &las::Header) -> anyhow::Result<u8> {
+    let f = header.point_format().to_u8().unwrap_or(255);
+    anyhow::ensure!(
+        matches!(f, 0..=3 | 6..=8),
+        "point data record format {f} is outside this profile, which covers formats \
+         0, 1, 2, 3, 6, 7 and 8; formats 4, 5, 9 and 10 carry waveform fields for which \
+         it defines no columns. Refusing rather than converting partially."
+    );
+    Ok(f)
 }
 
 impl Default for Columns {
@@ -107,6 +131,10 @@ impl Default for Columns {
             // An identity transform, so a `Columns` built by hand behaves as if its
             // coordinates were already raw.
             transforms: [(1.0, 0.0); 3],
+            // Format 7 is the profile's centre case — the one carrying every column this
+            // model defines — so a hand-built `Columns` exercises the full schema rather
+            // than a reduced one.
+            source_format: 7,
         }
     }
 }
@@ -152,6 +180,24 @@ impl Columns {
 
     /// Whether the source carried colour, and therefore whether a `color` column exists.
     #[must_use]
+    /// Whether the source format carries an overlap flag.
+    ///
+    /// The legacy record has none and encodes overlap as classification value 12, so
+    /// `flags.overlap` is omitted rather than fabricated, per `[[RFC-0002:C-ATTRS]]` 1a.
+    #[must_use]
+    pub fn has_overlap(&self) -> bool {
+        matches!(self.source_format, 6..=8)
+    }
+
+    /// Whether the source format carries a scanner channel.
+    ///
+    /// Absent from the legacy record, so `scan.channel` is omitted per
+    /// `[[RFC-0002:C-ATTRS]]` 1a.
+    #[must_use]
+    pub fn has_scanner_channel(&self) -> bool {
+        matches!(self.source_format, 6..=8)
+    }
+
     pub fn has_color(&self) -> bool {
         !self.red.is_empty()
     }
@@ -224,6 +270,7 @@ impl Columns {
             blue: take_u16(&self.blue),
             extra: self.extra.iter().map(|(n, v)| (n.clone(), v.reorder(order))).collect(),
             transforms: self.transforms,
+            source_format: self.source_format,
         }
     }
 
@@ -236,13 +283,7 @@ impl Columns {
         let mut reader = las::Reader::from_path(path)
             .with_context(|| format!("opening {}", path.display()))?;
 
-        let format = *reader.header().point_format();
-        anyhow::ensure!(
-            (6..=8).contains(&format.to_u8().unwrap_or(0)),
-            "point data record format {} is outside this profile, which covers formats \
-             6, 7 and 8; refusing rather than converting partially",
-            format.to_u8().unwrap_or(0)
-        );
+        let format = check_format(reader.header())?;
 
         let t = *reader.header().transforms();
         let transforms =
@@ -251,7 +292,7 @@ impl Columns {
         let layout = ExtraLayout::from_header(reader.header())?;
         let n = usize::try_from(reader.header().number_of_points()).unwrap_or(usize::MAX);
         let data = reader.read_all().context("decoding LAZ point records")?;
-        Self::from_point_data(&data, transforms, &layout, n)
+        Self::from_point_data(&data, transforms, &layout, n, format)
     }
 
     /// Decode a LAS or LAZ file in batches, without ever holding the whole file.
@@ -279,13 +320,7 @@ impl Columns {
         let mut reader = las::Reader::from_path(path)
             .with_context(|| format!("opening {}", path.display()))?;
 
-        let format = *reader.header().point_format();
-        anyhow::ensure!(
-            (6..=8).contains(&format.to_u8().unwrap_or(0)),
-            "point data record format {} is outside this profile, which covers formats \
-             6, 7 and 8; refusing rather than converting partially",
-            format.to_u8().unwrap_or(0)
-        );
+        let format = check_format(reader.header())?;
 
         let t = *reader.header().transforms();
         let transforms =
@@ -302,7 +337,7 @@ impl Columns {
                 break;
             }
             total += n as u64;
-            let batch = Self::from_point_data(&data, transforms, &layout, n)?;
+            let batch = Self::from_point_data(&data, transforms, &layout, n, format)?;
             sink(&batch)?;
         }
         Ok(total)
@@ -314,12 +349,14 @@ impl Columns {
         transforms: [(f64, f64); 3],
         layout: &ExtraLayout,
         n: usize,
+        source_format: u8,
     ) -> anyhow::Result<Self> {
         let mut c = Self {
             x: Vec::with_capacity(n),
             y: Vec::with_capacity(n),
             z: Vec::with_capacity(n),
             transforms,
+            source_format,
             ..Self::default()
         };
         let mut extra = layout.new_columns(n);
@@ -336,12 +373,19 @@ impl Columns {
             c.synthetic.push(p.is_synthetic);
             c.key_point.push(p.is_key_point);
             c.withheld.push(p.is_withheld);
-            c.overlap.push(p.is_overlap);
+            // Omitted rather than defaulted for the legacy record, which has no overlap
+            // flag at all: `[[RFC-0002:C-ATTRS]]` 1a makes presence a schema question, and
+            // pushing `false` would assert something the source never said.
+            if c.source_format >= 6 {
+                c.overlap.push(p.is_overlap);
+            }
             c.scan_angle.push(p.scan_angle as i16);
             c.scan_direction
                 .push(matches!(p.scan_direction, las::point::ScanDirection::LeftToRight));
             c.edge_of_flight_line.push(p.is_edge_of_flight_line);
-            c.scanner_channel.push(p.scanner_channel);
+            if c.source_format >= 6 {
+                c.scanner_channel.push(p.scanner_channel);
+            }
             c.user_data.push(p.user_data);
             c.point_source_id.push(p.point_source_id);
             if let Some(t) = p.gps_time {

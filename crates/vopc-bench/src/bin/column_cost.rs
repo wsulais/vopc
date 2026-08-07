@@ -30,6 +30,7 @@ fn flattened(cols: &Columns) -> Columns {
     let n = cols.len();
     Columns {
         transforms: cols.transforms,
+        source_format: cols.source_format,
         x: vec![0.0; n],
         y: vec![0.0; n],
         z: vec![0.0; n],

@@ -203,26 +203,28 @@ pub fn table_with(
         .as_slice(),
     )?
     .into_array();
-    let flags = StructArray::from_fields(
-        [
-            ("synthetic", bools(&c.synthetic)),
-            ("key_point", bools(&c.key_point)),
-            ("withheld", bools(&c.withheld)),
-            ("overlap", bools(&c.overlap)),
-        ]
-        .as_slice(),
-    )?
-    .into_array();
-    let scan = StructArray::from_fields(
-        [
-            ("angle", prim!(&c.scan_angle)),
-            ("direction_positive", bools(&c.scan_direction)),
-            ("edge_of_flight_line", bools(&c.edge_of_flight_line)),
-            ("channel", prim!(&c.scanner_channel)),
-        ]
-        .as_slice(),
-    )?
-    .into_array();
+    // `overlap` and `channel` are present if and only if the source format carries them,
+    // per [[RFC-0002:C-ATTRS]] 1a — the legacy formats 0-3 have neither, and (5) forbids
+    // representing an absent field as a null, so absence is structural.
+    let mut flag_fields: Vec<(&str, ArrayRef)> = vec![
+        ("synthetic", bools(&c.synthetic)),
+        ("key_point", bools(&c.key_point)),
+        ("withheld", bools(&c.withheld)),
+    ];
+    if c.has_overlap() {
+        flag_fields.push(("overlap", bools(&c.overlap)));
+    }
+    let flags = StructArray::from_fields(flag_fields.as_slice())?.into_array();
+
+    let mut scan_fields: Vec<(&str, ArrayRef)> = vec![
+        ("angle", prim!(&c.scan_angle)),
+        ("direction_positive", bools(&c.scan_direction)),
+        ("edge_of_flight_line", bools(&c.edge_of_flight_line)),
+    ];
+    if c.has_scanner_channel() {
+        scan_fields.push(("channel", prim!(&c.scanner_channel)));
+    }
+    let scan = StructArray::from_fields(scan_fields.as_slice())?.into_array();
 
     let mut owned: Vec<(String, ArrayRef)> = vec![
         ("position".into(), position_column(c, scaled)?),
