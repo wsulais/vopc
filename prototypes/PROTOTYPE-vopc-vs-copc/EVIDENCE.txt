@@ -3086,3 +3086,82 @@ STILL OUT OF CORE ONLY FOR THE FLAT ARMS
     specifically is what lets the same machinery serve Morton and Hilbert, so both remain
     comparable on size and on queries. They were built in core here because 25.5 GB fitted;
     at 1.13 G points they will not.
+
+
+Run 40 — 2026-08-07 — the size gap is attributes, not density
+----------------------------------------------------------------
+
+Run 39 recorded VOPC at 2.0-2.35x COPC on the dense 40 m tiles and 1.04x on the survey, and
+attributed the difference to density. That was a guess from two points on different
+datasets, and it is WRONG.
+
+THINNING ONE TILE DOES NOT REACH PARITY
+
+    `bin/density_sweep` decimates b3 by taking every n-th point. Same extent, same scene,
+    same instrument, same header — only the point count changes, so anything that moves is
+    density and not provenance.
+
+        keep      points   pts/m2   copc B/pt   vopc B/pt   hilbert   vopc/copc
+        1024      65,675       41       11.63       18.40     17.15      1.58x
+         512     131,350       82       11.70       17.50     16.88      1.50x
+         256     262,699      164       10.90       17.43     16.74      1.60x
+         128     525,397      328       10.94       17.36     16.61      1.59x
+          64   1,050,794      657        9.89       17.14     16.27      1.73x
+          32   2,101,588    1,313        9.78       16.88     16.22      1.73x
+          16   4,203,176    2,627        8.64       16.71     15.94      1.93x
+           8   8,406,352    5,254        8.46       16.35     15.56      1.93x
+           4  16,812,703   10,508        7.20       15.76     14.95      2.19x
+
+    The ratio does fall with density, from 2.19x to about 1.55x, AND THEN STOPS. It
+    plateaus around 1.5-1.6x and never approaches 1.0. Meanwhile the real survey sits at
+    1.04x at 64 points per square metre, a density at which THIS tile measures 1.5x.
+
+    So at equal density the two datasets differ by half again. Density is real but it is
+    not the answer, and there is no density at which thinning this tile makes VOPC free.
+
+THE PER-FIELD BREAKDOWN SAYS WHAT IS
+
+    `bin/field_dump` reads the footer's own accounting off an artifact that already exists.
+    4a-ordering-only, bytes per point:
+
+        field             b3 (42k/m2)    survey (64/m2)    difference
+        position                5.430             3.602        -1.828
+        gps_time                3.781             0.002        -3.779
+        intensity               1.891             0.002        -1.889
+        color                   2.192             2.538        +0.346
+        scan                    0.418             0.009        -0.409
+        everything else         0.060             0.039        -0.021
+        TOTAL                  13.772             6.192        -7.580
+
+    GPS TIME AND INTENSITY ALONE ARE 5.67 B/POINT ON b3 AND 0.004 ON THE SURVEY. With
+    `scan`, they are 6.08 of the 7.58 difference — EIGHTY PERCENT. Position accounts for
+    1.83, or 24%.
+
+    The survey is an Agisoft photogrammetric product: its gps_time and intensity are
+    constant, so both formats pay nothing for them and the comparison reduces to position
+    and colour, where VOPC is competitive. b3 is a scan carrying real per-point GPS time and
+    intensity, and there LAZ's specialised predictive coders beat Vortex's generic encodings
+    by enough to set the ratio on their own.
+
+    The decisive check: VOPC's NON-POSITION attributes on b3 come to 8.34 B/point, which is
+    more than COPC's ENTIRE 5.88 B/point for the same data. The position column is not the
+    problem. Attribute encoding is.
+
+SO: WHERE IS VOPC THE SAME SIZE AS COPC?
+
+    Not at a density. At an ATTRIBUTE PROFILE. VOPC reaches parity when per-point gps_time
+    and intensity are constant or absent, so that cost is dominated by position and colour —
+    which is the case for photogrammetric products and not for scans that carry a real time
+    channel.
+
+    Quoting "VOPC costs 5% over COPC" without saying which of those two kinds of file it was
+    measured on would be a misleading claim, and run 39 came close to making it.
+
+WHAT THIS POINTS AT
+
+    The largest single win available is `gps_time`: 27.5% of b3's file, stored as `f64`
+    where LAZ delta-codes it against a running predictor. It is the same shape of finding as
+    run 20's on coordinates — a column stored as the wrong type — and the affine ALP work of
+    runs 24-26 is the obvious instrument to try on it. `intensity` at 13.7% is second.
+
+    Hilbert is 3-5% smaller than Morton at every density in the sweep, consistent and small.
