@@ -130,6 +130,28 @@ impl ExtraValues {
         }
     }
 
+    /// Reorder this column by a permutation of row indices.
+    #[must_use]
+    pub fn reorder(&self, order: &[u32]) -> Self {
+        macro_rules! pick {
+            ($v:expr, $variant:ident) => {
+                Self::$variant(order.iter().map(|i| $v[*i as usize]).collect())
+            };
+        }
+        match self {
+            Self::U8(v) => pick!(v, U8),
+            Self::I8(v) => pick!(v, I8),
+            Self::U16(v) => pick!(v, U16),
+            Self::I16(v) => pick!(v, I16),
+            Self::U32(v) => pick!(v, U32),
+            Self::I32(v) => pick!(v, I32),
+            Self::U64(v) => pick!(v, U64),
+            Self::I64(v) => pick!(v, I64),
+            Self::F32(v) => pick!(v, F32),
+            Self::F64(v) => pick!(v, F64),
+        }
+    }
+
     /// Read the value at `index` as `f64`, for predicates that do not care about width.
     #[must_use]
     pub fn as_f64(&self, index: usize) -> Option<f64> {

@@ -12,6 +12,7 @@
 pub mod copc;
 pub mod laz;
 pub mod parquet;
+pub mod vopc;
 pub mod vortex;
 
 use std::path::Path;
@@ -99,12 +100,10 @@ pub fn registry() -> Vec<Box<dyn Arm>> {
         Box::new(parquet::ParquetArm),
         Box::new(vortex::VortexArm::chunked()),
         Box::new(vortex::VortexArm::single_chunk()),
-        Box::new(Pending::new(
-            "4a-ordering-only",
-            "the (level, morton) ordering and nothing else",
-            "level assignment plus an external sort, then the stock Vortex writer",
-            true,
-        )),
+        Box::new(vopc::VopcArm::default()),
+        Box::new(vopc::VopcArm::with_scaled_coords()),
+        Box::new(vopc::VopcArm::with_hilbert()),
+        Box::new(vopc::VopcArm::with_duplicated_axes()),
         Box::new(Pending::new(
             "4b-cell-aligned",
             "Morton-prefix boundary alignment",
@@ -156,7 +155,17 @@ mod tests {
     fn implemented_arms_are_recorded_deliberately() {
         // Tightening this list is how the harness records progress: when an arm lands,
         // it is added here on purpose rather than by accident.
-        let implemented = ["0-laz", "1-copc", "2-parquet", "3-vortex", "3s-vortex-1chunk"];
+        let implemented =
+        [
+            "0-laz",
+            "1-copc",
+            "2-parquet",
+            "3-vortex",
+            "3s-vortex-1chunk",
+            "4a-ordering-only",
+            "4a-int-coords",
+            "4a-hilbert",
+        ];
         let names: Vec<_> = registry().iter().map(|a| a.name()).collect();
         for name in implemented {
             assert!(names.contains(&name), "{name} missing from the registry");

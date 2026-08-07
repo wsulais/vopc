@@ -9,87 +9,91 @@ status = "active"
 [content]
 text = """
 An ordering that exists only as a physical property of the file is invisible to a
-query engine. A client cannot write `level <= 3` against an implicit invariant, and
-a planner cannot prune on a value it has no column statistics for. The ordering
-keys must therefore be ordinary columns, with the ordinary consequences: they are
-projectable, they are predicable, and they acquire per-zone minima and maxima for
-free. Position is subject to the same reasoning, with one addition — the host
-already has a geometry type, and a second, parallel representation of position
-would fork the ecosystem for no gain.
+query engine. A client cannot write `level <= 3` against an implicit invariant, and a
+planner cannot prune on a value it has no column statistics for. The ordering keys
+must therefore be columns — but only to the extent that something reads them, because
+a key stored on every row is a key paid for on every row.
 
-1. A conforming file MUST store both ordering keys as columns of the table.
-   - The level column MUST be an unsigned integer type wide enough to represent
-     the declared maximum level.
-   - The Morton column MUST be an unsigned integer type wide enough to represent
-     the declared total bit allocation.
-   - Both columns MUST be non-nullable.
-2. Both columns MUST be stored even though both are derivable from position.
-   - A reader MUST NOT be required to recompute either value in order to evaluate
-     a predicate on it.
+1. A conforming file MUST store the level as an ordinary column of the table.
+   - The level column MUST be an unsigned integer type wide enough to represent the
+     declared maximum level.
+   - It MUST be non-nullable.
+2. The level column MUST be stored even though it is derivable from position.
+   - Its per-zone minima and maxima are what make a level selection prune, and a
+     derived value would have no statistics to prune against.
 3. Position MUST be stored in the host's geometry extension type rather than in
    columns defined by this specification.
-   - The coordinate storage MUST be the separated encoding — one field per axis —
-     and MUST NOT be an interleaved or opaque binary encoding.
+   - The coordinate storage MUST be the separated encoding — one field per axis — and
+     MUST NOT be an interleaved or opaque binary encoding.
    - The coordinate reference system MUST be carried in that column's extension
      metadata, and MUST NOT be restated in the declaration.
    - A conforming file MUST permit a projection that reads the ordering columns
      without reading the position column, and one that reads the position column
      without reading the ordering columns.
-4. The names of the level column, the Morton column and the position column MUST
-   be declared per `C-DECLARE` 4 rather than fixed by this specification.
-   - A writer SHOULD name the ordering columns `level` and `morton` where no
-     existing schema constrains it.
-5. A row's Morton value MUST be the key of that row's position, computed per
-   `C-KEY` from the declared axis ranges and bit allocation.
-   - This correspondence is what makes the ordering mean anything; without it the
-     Morton column is an arbitrary sequence that happens to be sorted.
-   - The observable form is the per-zone check in `C-VERIFY` 2: the cell codes
-     implied by a zone's position bounding box MUST contain that zone's Morton
-     range.
+4. The names of the level column, the position column and the Morton column where one
+   is present MUST be declared per `C-DECLARE` 4 rather than fixed by this
+   specification.
+   - A writer SHOULD name them `level`, `position` and `morton` where no existing
+     schema constrains it.
+5. A Morton column is OPTIONAL. Where one is present, every value MUST be the cell
+   identifier of that row's position at the declared key precision, computed per
+   `C-KEY`.
+   - The declared key precision MUST NOT exceed the total bit allocation.
+   - A file declaring cell-aligned partitioning per `C-ALIGN` MUST carry a Morton
+     column whose precision is at least the alignment level's prefix length.
+   - Where no Morton column is present, the declaration MUST say so, and a reader
+     MUST fall back to the position column's per-zone bounding boxes wherever
+     `C-VERIFY` 2 or `C-ALIGN` 3 would otherwise use Morton statistics.
 
 #### Note (per-axis projection)
 
-Item 3 buys the host's per-zone bounding-box statistic, its spatial pruning rules
-and its coordinate-reference-system convention. It currently costs per-axis IO
-projection: a host that dispatches layout by dtype may treat an extension-typed
-column as one unit, so reading one axis reads them all. That is a host limitation
-rather than a property of this specification, and it does not affect correctness —
-only how many bytes a single-axis query moves. Item 3's third bullet is
-deliberately written at column granularity so that this clause remains satisfiable
-today and becomes strictly better if the host later shreds extension storage.
+Item 3 buys the host's per-zone bounding-box statistic, its spatial pruning rules and
+its coordinate-reference-system convention. It currently costs per-axis IO projection:
+a host that dispatches layout by dtype may treat an extension-typed column as one
+unit, so reading one axis reads them all. That is a host limitation rather than a
+property of this specification, and it affects only how many bytes a single-axis query
+moves.
 
 #### Rationale
 
-Item (2) looks wasteful and is not. Sorted as `C-ORDER` 1 requires, the level
-column is a short run of repeated values and the Morton column is monotonically
-increasing within each level, which is the best case for both run-length and
-frame-of-reference encoding — so the pair costs very little of the file. Against
-that, deriving either value at query time would mean every engine reading these
-files needs a Morton implementation agreeing bit-for-bit with the writer's,
-including its quantisation and its per-axis bit allocation. Storing the columns
-moves that agreement into the file, where the declaration can state it and a
-reader can check it.
+Item (5) was originally an obligation to store the full key on every row, on the
+reasoning that a derived value carries no zone statistics and therefore prunes
+nothing. That reasoning is sound in general and does not hold here, which measurement
+made plain rather than argument: no query prunes on Morton — spatial predicates prune
+on the position column's bounding box and level selections prune on the level column —
+and the full key cost between 2.97 and 4.35 bytes per row depending on its width,
+which was 15% of a conforming file.
 
-Storing them is also what makes the pruning work at all, and this is the detail
-that motivates the whole approach: minimum and maximum are already computed as
-per-zone statistics for any numeric column, so a predicate on a stored level or
-Morton column prunes through the existing mechanism with no new statistic
-registered and no change to the file format. A derived value would have no
-statistics and would prune nothing.
+The cost also runs the wrong way as data grows. A key compresses well when the data
+saturates its space and badly when it is sparse, so a larger, finer survey — which
+wants a wider key to address its own resolution — pays more per row, not less. A
+billion-point block at millimetre quantisation would spend gigabytes on the column.
 
-Item (3) is the clause's most consequential line. The separated-encoding requirement
-is what makes it worth having: an interleaved or binary-blob geometry would restore
-the whole-record decode cost that choosing a columnar host was meant to eliminate.
-Why composing on the host's geometry type is preferable to defining a private triple
-of coordinate columns, and what that composition costs, is a comparative question
-argued in the accompanying architecture decision rather than here.
+No other level-of-detail format stores a per-point spatial key: COPC, EPT, Potree and
+3D Tiles all attach it to the addressable unit — node, tile — and amortise it over the
+points inside. `docs/findings/spatial-key-storage-survey.md` sets that out. The
+equivalent unit here is the zone, which already carries a bounding box because the
+host registers one as a zone statistic for geometry columns, so the node key this
+design needs exists whether or not a Morton column does.
 
-Requiring the coordinate reference system to live in exactly one place is the same
-discipline applied to metadata. Two declarations of one fact diverge; the one that
-travels with the column is the one that survives a projection.
+What is genuinely lost without the column is the ability to check that the *declared*
+curve is the curve the writer used, since the correspondence between key and position
+is the only thing tying declared axis ranges and bit allocation to the data. That is
+why the column survives as an option with a declared precision rather than being
+removed: a writer that wants the guarantee pays for exactly as much of it as it wants,
+and one that does not pays nothing. A precision of eighteen bits measured 0.27 bytes
+per row, an order of magnitude below the full key, and is enough to identify cells at
+the depths alignment and client-side addressing care about.
 
-Item (3)'s third bullet preserves what matters from the two-audience argument: an
-analytical query that never touches position must not pay for it, and a pruning
-pass that reads only the Morton column must not decode geometry. Both remain true
-at column granularity regardless of how the host lays out the axes within a
-geometry column."""
+Item (2) keeps the level column mandatory, and it is worth being clear why the same
+argument does not apply to it. Level *is* pruned on — it is the whole level-of-detail
+mechanism — and it costs almost nothing, measuring 2,820 bytes for 5.6 million rows,
+because sorted rows make it a short run per level. An obligation that is both used and
+free needs no relaxation.
+
+Item (3) is a deliberate refusal to invent. The separated-encoding requirement is what
+makes the arrangement worth having: an interleaved or binary-blob geometry would
+restore the whole-record decode cost that choosing a columnar host was meant to
+eliminate. Why composing on the host's geometry type is preferable to defining a
+private triple of coordinate columns, and what that composition costs, is a
+comparative question argued in the accompanying architecture decision rather than here."""

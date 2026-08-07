@@ -35,6 +35,7 @@ pub mod columns;
 pub mod extra;
 pub mod measure;
 pub mod morton;
+pub mod scaled_point;
 pub mod vopc;
 
 pub use arm::Arm;

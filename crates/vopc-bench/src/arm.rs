@@ -171,7 +171,7 @@ impl QueryCase {
 }
 
 /// A built artifact for one arm.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Artifact {
     /// Where the artifact was written.
     pub path: PathBuf,

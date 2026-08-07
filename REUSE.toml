@@ -34,3 +34,14 @@ path = ["prototypes/**/EVIDENCE.txt", "prototypes/**/Cargo.lock"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "Copyright the GeoVortex contributors"
 SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+# Vendored upstream: patched copies of vortex-layout, vortex-file and vortex-alp 0.83.0,
+# plus copc-rs 0.5.0, each carrying the
+# extension-struct shredding change under test. Upstream's own files already
+# carry Apache-2.0 SPDX headers; this covers the crate metadata that does not.
+# See docs/upstream/extension-struct-shredding.md.
+[[annotations]]
+path = ["vendor/vortex-layout/**", "vendor/vortex-file/**", "vendor/vortex-alp/**", "vendor/copc-rs/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright the Vortex contributors"
+SPDX-License-Identifier = "Apache-2.0"

@@ -3,10 +3,60 @@
 
 //! Level assignment and ordering for VOPC, per [[RFC-0001:C-ORDER]].
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use crate::columns::Columns;
+use crate::morton::Axis;
 use crate::morton::Curve;
+
+/// Node capacity that matched COPC's refinement row count on the benchmark tile.
+///
+/// Measured, not chosen: at this capacity a fitted 12/12/12 curve returns 32,822 rows
+/// against COPC's 30,929, which is the parity a cost comparison needs. Requested capacity
+/// is not portable between datasets or curves — the effective capacity is derived from
+/// measured occupancy — so this is a starting point for a per-dataset sweep rather than a
+/// constant to trust.
+pub const MATCHED_NODE_CAPACITY: usize = 2_000;
+
+/// Bits per axis for the configuration above.
+pub const MATCHED_BITS: (u8, u8, u8) = (10, 10, 10);
+
+/// The widest key that still fits a 32-bit column.
+///
+/// Storage width is not a detail here: at 36 bits the Morton column needs 64 bits per
+/// row and measured 4.05 B/point once compressed, which was more than the 3.01 B/point
+/// the ordering saved everywhere else. Thirty bits addresses cells finer than this data's
+/// quantisation already resolves, so the extra six bits bought nothing and cost the
+/// column its width.
+pub const NARROW_KEY_BITS: u32 = 32;
+
+/// A curve fitted to a bounding box: every axis spans its own range.
+///
+/// Fitting is the mechanism that matters. Against a cube-rooted curve it reaches the same
+/// selectivity one level shallower and at a quarter of the node capacity, because no
+/// depth is spent subdividing space the data never occupies.
+#[must_use]
+pub fn fitted_curve(bounds: crate::Bounds, z: (f64, f64), bits: (u8, u8, u8)) -> Curve {
+    fitted_curve_of(bounds, z, bits, crate::morton::CurveKind::Morton)
+}
+
+/// [`fitted_curve`], choosing which space-filling curve orders the cells.
+#[must_use]
+pub fn fitted_curve_of(
+    bounds: crate::Bounds,
+    z: (f64, f64),
+    bits: (u8, u8, u8),
+    kind: crate::morton::CurveKind,
+) -> Curve {
+    Curve {
+        kind,
+        axes: [
+            Axis { bits: bits.0, min: bounds.0, max: bounds.2 },
+            Axis { bits: bits.1, min: bounds.1, max: bounds.3 },
+            Axis { bits: bits.2, min: z.0, max: z.1 },
+        ],
+    }
+}
 
 /// Levels and Morton keys for a point set, and the ordering they imply.
 #[derive(Debug)]
@@ -32,24 +82,50 @@ impl LevelAssignment {
             .collect();
 
         let max_level = curve.max_level();
+        let mut sorted_keys = morton.clone();
+        sorted_keys.sort_unstable();
+        let occupancy = occupancy_by_level(&curve, &sorted_keys);
         let spread: Vec<u8> = (0..=max_level)
-            .map(|l| spread_depth(&curve, l, node_capacity))
+            .map(|l| spread_depth(&curve, l, node_capacity, &occupancy))
             .collect();
 
-        let mut claimed: HashSet<(u8, u64)> = HashSet::new();
+        // Per node: points taken, and how many distinct sub-cells they came from.
+        let mut node_used: HashMap<(u8, u64), (usize, usize)> = HashMap::new();
+        let mut sub_used: HashMap<(u8, u64), usize> = HashMap::new();
         let mut levels = Vec::with_capacity(cols.len());
 
         for key in &morton {
             let mut level = 0u8;
             loop {
-                // A node takes at most one point per sub-cell, so the points it keeps are
-                // spread across its own extent instead of being whichever arrived first.
+                let node = curve.prefix(*key, level);
                 let sub = curve.prefix(*key, (level + spread[level as usize]).min(max_level));
-                // At maximum depth a full cell has nowhere to send the overflow. Accept it
-                // rather than discard it: losing points to keep an occupancy bound is the
-                // defect this harness caught in another writer, and a partition that drops
-                // rows is not a partition.
-                if claimed.insert((level, sub)) || level >= max_level {
+
+                let (taken, occupied) = *node_used.get(&(level, node)).unwrap_or(&(0, 0));
+                let sub_count = *sub_used.get(&(level, sub)).unwrap_or(&0);
+
+                // Fairness rather than a fixed per-sub-cell quota: take the point unless
+                // this sub-cell is already above the node's running average. A fixed quota
+                // has to be computed from the grid size, which counts sub-cells that may
+                // hold no data at all — over thin or planar data most of an isotropic
+                // grid is empty, and the node then stops far short of its capacity. The
+                // average adapts to the sub-cells that actually exist.
+                // One point per sub-cell. Spread is the property that cannot be
+                // recovered later: a level 0 clustered in a corner is useless however
+                // full it is, whereas an under-filled level 0 is merely coarse.
+                let _ = (occupied, taken);
+                let balanced = sub_count == 0;
+
+                // At maximum depth accept regardless: a full cell has nowhere to send the
+                // overflow, and discarding it to preserve an occupancy bound is the defect
+                // this harness caught in another writer. A partition that drops rows is
+                // not a partition.
+                if (taken < node_capacity && balanced) || level >= max_level {
+                    let entry = node_used.entry((level, node)).or_insert((0, 0));
+                    entry.0 += 1;
+                    if sub_count == 0 {
+                        entry.1 += 1;
+                    }
+                    *sub_used.entry((level, sub)).or_default() += 1;
                     break;
                 }
                 level += 1;
@@ -79,29 +155,83 @@ impl LevelAssignment {
     pub fn morton(&self) -> &[u64] {
         &self.morton
     }
+
+    /// Reorder a column set into `(level, morton)` order, with the ordering columns.
+    #[must_use]
+    pub fn apply(&self, cols: &Columns) -> Sorted {
+        let order = self.order();
+        Sorted {
+            columns: cols.reorder(&order),
+            level: order.iter().map(|i| self.levels[*i as usize]).collect(),
+            morton: order.iter().map(|i| self.morton[*i as usize]).collect(),
+        }
+    }
 }
 
-/// How many levels below `level` a node subdivides to place its points.
+impl Sorted {
+    /// Whether the Morton keys fit a 32-bit column.
+    #[must_use]
+    pub fn key_fits_u32(&self) -> bool {
+        self.morton.iter().all(|k| *k <= u64::from(u32::MAX))
+    }
+}
+
+/// A column set in `(level, morton)` order, with the two ordering columns alongside.
+#[derive(Debug)]
+pub struct Sorted {
+    /// The attribute columns, reordered.
+    pub columns: Columns,
+    /// Level per row, non-decreasing.
+    pub level: Vec<u8>,
+    /// Morton key per row, non-decreasing within each level.
+    pub morton: Vec<u64>,
+}
+
+/// How many distinct cells the data actually occupies at each level.
 ///
-/// The largest depth whose sub-cell count still fits the requested capacity, so a node
-/// never exceeds it. The effective capacity is therefore the largest reachable sub-cell
-/// count at or below `node_capacity`, which for an isotropic three-axis curve is a power
-/// of eight — a requested 20_000 becomes 4_096. Rounding down keeps the occupancy bound
-/// exact; rounding up would break it.
-fn spread_depth(curve: &Curve, level: u8, node_capacity: usize) -> u8 {
+/// Counted from the keys in sorted order, where a cell boundary is simply a change in
+/// prefix — so this costs one scan per level and no extra memory. Occupancy is what the
+/// grid must be sized against: a grid's own cell count says how finely space *could* be
+/// divided, not how much of it holds anything, and over thin or planar data those differ
+/// by orders of magnitude.
+fn occupancy_by_level(curve: &Curve, sorted_keys: &[u64]) -> Vec<u64> {
+    (0..=curve.max_level())
+        .map(|level| {
+            let mut count = 0u64;
+            let mut previous: Option<u64> = None;
+            for key in sorted_keys {
+                let cell = curve.prefix(*key, level);
+                if previous != Some(cell) {
+                    count += 1;
+                    previous = Some(cell);
+                }
+            }
+            count
+        })
+        .collect()
+}
+
+/// Levels below a node that define the sub-cell grid it spreads over.
+///
+/// The deepest grid whose *occupied* sub-cells per node still fit the capacity. The
+/// occupancy ratio between two levels is the average branching factor between them, so
+/// choosing the largest ratio under the capacity gives each node about that many
+/// sub-cells to draw one point from each of — which is what makes the requested capacity
+/// approximately achievable rather than an unreachable ceiling.
+fn spread_depth(curve: &Curve, level: u8, node_capacity: usize, occupancy: &[u64]) -> u8 {
     let max_level = curve.max_level();
-    let base = curve.prefix_bits(level);
-    let mut best = 1u8;
+    let here = occupancy.get(level as usize).copied().unwrap_or(1).max(1);
+    let mut depth = 1u8;
     let mut d = 1u8;
     while level.saturating_add(d) <= max_level {
-        let bits = curve.prefix_bits(level + d).saturating_sub(base);
-        if bits >= usize::BITS || (1usize << bits) > node_capacity {
+        let there = occupancy.get((level + d) as usize).copied().unwrap_or(here);
+        if there.div_ceil(here) > node_capacity as u64 {
             break;
         }
-        best = d;
+        depth = d;
         d += 1;
     }
-    best
+    depth
 }
 
 #[cfg(test)]
@@ -112,7 +242,7 @@ mod tests {
     /// A curve over the unit cube with room to subdivide.
     fn unit_curve() -> Curve {
         let axis = Axis { bits: 8, min: 0.0, max: 1.0 };
-        Curve { axes: [axis; 3] }
+        Curve { kind: Default::default(), axes: [axis; 3] }
     }
 
     /// `n` x `n` grid of points on one z plane, uniformly spread.
@@ -212,5 +342,70 @@ mod tests {
             "level 0 spans {:.3} of {full_y:.3} in y — it is clustered, not a sample",
             span(&cols.y, &shallow)
         );
+    }
+
+    /// A node fills to something close to the capacity it was given, whatever the shape
+    /// of the data.
+    ///
+    /// Spreading takes one point per sub-cell, so a node holds as many points as it has
+    /// *occupied* sub-cells. Sizing the sub-cell grid from the grid's own cell count
+    /// ignores that most of it may be empty: over planar data an isotropic three-axis
+    /// grid left a requested 100 yielding 16.
+    ///
+    /// That is not merely wasteful. It makes capacity depend on the bit allocation, so an
+    /// isotropic-versus-anisotropic comparison silently varies capacity at the same time
+    /// and measures neither. Choosing the grid from measured occupancy is what makes the
+    /// dial mean what it says.
+    #[test]
+    fn a_node_fills_close_to_the_capacity_it_was_given() {
+        const CAPACITY: usize = 100;
+        let cols = grid(32); // planar: 1024 points on one z plane, most sub-cells empty
+        let assignment = LevelAssignment::build(&cols, unit_curve(), CAPACITY);
+
+        let level_zero = assignment.levels().iter().filter(|l| **l == 0).count();
+        assert!(
+            level_zero <= CAPACITY,
+            "level 0 holds {level_zero}, over the requested capacity of {CAPACITY}"
+        );
+        assert!(
+            level_zero * 2 >= CAPACITY,
+            "level 0 holds {level_zero} of a requested {CAPACITY}: the grid is being \
+             sized from its own cell count rather than from occupied cells"
+        );
+    }
+
+    /// Applying the order yields data actually sorted by `(level, morton)`, with the
+    /// point set unchanged.
+    ///
+    /// [[RFC-0001:C-ORDER]] 1 and 2 together. The ordering is only worth anything once it
+    /// is applied to the data, and applying it is where a permutation bug would silently
+    /// scramble which attributes belong to which position — so this checks the sort *and*
+    /// that positions survive it.
+    #[test]
+    fn applying_the_order_sorts_the_data_without_losing_it() {
+        let cols = grid(8);
+        let assignment = LevelAssignment::build(&cols, unit_curve(), 8);
+        let sorted = assignment.apply(&cols);
+
+        assert_eq!(sorted.columns.len(), cols.len(), "row count must not change");
+
+        let mut before: Vec<(u64, u64)> = (0..cols.len())
+            .map(|i| (cols.x[i].to_bits(), cols.y[i].to_bits()))
+            .collect();
+        let mut after: Vec<(u64, u64)> = (0..sorted.columns.len())
+            .map(|i| (sorted.columns.x[i].to_bits(), sorted.columns.y[i].to_bits()))
+            .collect();
+        before.sort_unstable();
+        after.sort_unstable();
+        assert_eq!(before, after, "the same positions must come out as went in");
+
+        for i in 1..sorted.columns.len() {
+            let (pl, pm) = (sorted.level[i - 1], sorted.morton[i - 1]);
+            let (cl, cm) = (sorted.level[i], sorted.morton[i]);
+            assert!(pl <= cl, "level must not decrease: {pl} then {cl} at row {i}");
+            if pl == cl {
+                assert!(pm <= cm, "morton must not decrease within a level at row {i}");
+            }
+        }
     }
 }

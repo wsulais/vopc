@@ -27,7 +27,7 @@ to isolate exactly one mechanism from the row above it.
 | **3 — Vortex** | Vortex + `vortex-geo` 0.83, points in file order, default chunking | Vortex's encoding, over and above generic columnar. What you get today with no new work |
 | **4a — ordering only** | Arm 3 + `(level, morton)` ordering, handed to the **unmodified** stock writer | The ordering, and nothing else |
 | **4b — cell-aligned** | Arm 4a + Morton-prefix-aligned partitions via a custom `LayoutStrategy` | Boundary alignment |
-| **4c — anisotropic** | Arm 4a with a per-axis-scaled Morton key | Anisotropy, at ~50:1 aspect ratio |
+| **4c — cube-rooted** | Arm 4a with every axis forced to the same world extent | The cube constraint COPC carries, at ~50:1 aspect ratio |
 
 Arm 2 is the arm that keeps the headline claim honest. Without it, any win over
 LAZ or COPC could be credited to Vortex when it is really just "columnar beats a
@@ -51,10 +51,24 @@ custom write path that forgoes byte-size coalescing. **If 4b does not beat 4a, t
 optional conformance level in `[[RFC-0001:C-ALIGN]]` has no reason to be
 exercised** — a legitimate and useful result.
 
-Arm 4c branches from 4a rather than 4b, so anisotropy is measured against the
-cheap baseline rather than compounded with alignment. The dataset is ~50:1 in
-aspect ratio (`docs/findings/dataset-block003.md`), so an isotropic and an
-anisotropic key will differ measurably.
+Arm 4c branches from 4a rather than 4b, so the cube constraint is measured against
+the cheap baseline rather than compounded with alignment.
+
+**4c was respecified after measurement.** It originally used a per-axis *bit
+allocation* to express anisotropy, on the assumption that giving a thin axis fewer
+bits was the mechanism the dataset finding predicted. It is not. At fidelity
+matched to COPC, `fitted 15/15/6` needs depth 12 for worse selectivity than
+`fitted 12/12/12` at depth 9 — starving an axis means later levels split fewer
+axes, so more levels are needed to reach a given cell size.
+
+The mechanism that *does* hold is per-axis **ranges**: a curve fitted to the
+data's bounding box reaches COPC's selectivity one level shallower and at 4x less
+node capacity than a cube-rooted one. But arm 4a already fits its axes to the data,
+so 4a-vs-4c would have compared nothing. 4c is therefore now the **cube-rooted
+control** — every axis forced to the same world extent, which is the constraint
+COPC is actually required to carry and the thing
+`docs/findings/dataset-block003.md` measured when it found the data filling 1.8% of
+its cube's Z extent.
 
 ### Side measurement: position representation
 

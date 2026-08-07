@@ -3,7 +3,7 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/vopc-bench"]
+members = ["crates/vopc-bench", "vendor/vortex-layout", "vendor/vortex-file", "vendor/copc-rs", "vendor/vortex-alp"]
 
 [workspace.package]
 edition = "2024"
@@ -22,7 +22,17 @@ tempfile = "3"
 thiserror = "2"
 arrow = "57"
 parquet = "57"
-vortex = { version = "0.83", features = ["tokio"] }
+vortex = { version = "0.83", features = ["tokio", "unstable_encodings"] }
 vortex-geo = "0.83"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 futures = "0.3"
+
+# Local patch under test: extension-struct shredding in the layout writer.
+# See docs/upstream/extension-struct-shredding.md — vendored so the hypothesis can be
+# measured before the patch is proposed. `vendor/` is excluded from the workspace so it
+# is built as a dependency, not as a member.
+[patch.crates-io]
+vortex-layout = { path = "vendor/vortex-layout" }
+vortex-file = { path = "vendor/vortex-file" }
+copc-rs = { path = "vendor/copc-rs" }
+vortex-alp = { path = "vendor/vortex-alp" }

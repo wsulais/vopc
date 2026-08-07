@@ -33,7 +33,9 @@ assumes an alignment the file does not have will prune away rows it needed.
 3. A reader MUST verify a declared alignment claim before relying on it, and MUST
    fail the read when the claim does not hold, per `C-VERIFY` 1.
    - The check MUST compare the level-k key prefix of each unit's Morton minimum
-     against that of its maximum, per `C-KEY` 3.
+     against that of its maximum, per `C-KEY` 3. A file declaring alignment carries a
+     Morton column of sufficient precision by `C-COLUMNS` 5, so this check is always
+     available where the claim is made.
    - The check MUST be linear in the number of units and independent of the number
      of rows, and a reader MUST be able to report the number of units it examined.
 4. A reader that ignores the declared alignment MUST remain correct.

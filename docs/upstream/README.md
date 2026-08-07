@@ -40,3 +40,17 @@ the same three questions before it is worth anyone's time:
   assumption about upstream that turned out to be false.
 - **Send the measurement, not the adjective.** These proposals are competing for
   maintainer attention against people who have profiled their changes.
+
+- [copc-rs reads multi-page hierarchies from the wrong offsets](copc-rs-hierarchy-paging.md)
+  — every query on a real-world COPC returns zero points, silently. Patched, verified,
+  ready to send.
+
+- [Allow integer coordinate storage with a declared transform](geoarrow-integer-coordinates.md)
+  — GeoArrow's `f64` coordinate mandate costs 2.7-3x on the position column of real survey
+  data. Measured; the corpus decision it implies is still open.
+
+- [Give ALP an affine model](alp-affine-model.md)
+  — ALP models `k * 10^(f-e)` with no offset, so a column produced as `integer * scale +
+  offset` compresses as raw doubles. Adding a base and a one-bit ulp correction makes those
+  columns 5.2x-6.0x smaller and leaves every other column byte-identical. Implemented,
+  measured, ready to send.

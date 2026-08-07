@@ -106,11 +106,16 @@ impl VortexArm {
 /// Without `vortex_geo::initialize` the point column carries no bounding-box statistic,
 /// which is exactly the case `[[RFC-0001:C-VERIFY]]` 6 calls "unperformed rather than
 /// passed".
-fn session() -> VortexSession {
+pub fn session() -> VortexSession {
     // The session needs a runtime handle: reads and writes are async, and without one
     // every scan asserts. `with_tokio` binds the ambient runtime we create per call.
     let session = VortexSession::default().with_tokio();
     vortex_geo::initialize(&session);
+    // Our own point type, for the integer-coordinate experiment. Registered alongside
+    // vortex-geo's rather than instead of it: the two arms must be readable by one session
+    // or their timings are not comparable.
+    vortex::array::dtype::session::DTypeSessionExt::dtypes(&session)
+        .register(crate::scaled_point::ScaledPoint);
     session
 }
 
@@ -141,7 +146,29 @@ fn extra_col(v: &ExtraValues) -> ArrayRef {
 
 /// The `vortex.geo.point` column: `Struct<x, y, z>` of non-nullable `f64` tagged with the
 /// geometry extension type.
-fn position_column(c: &Columns) -> anyhow::Result<ArrayRef> {
+///
+/// The tag is kept unconditionally. Shredding happens in the layout writer — see
+/// `vendor/vortex-layout` and `docs/upstream/extension-struct-shredding.md` — so the column
+/// is stored one buffer per axis *and* still reads back as `vortex.geo.point`. Dropping the
+/// tag to get the same layout would forfeit `GeometryAabb` and the spatial prune rules,
+/// which is the trade `[[RFC-0001:C-COLUMNS]]` 3 already rejected.
+fn position_column(c: &Columns, scaled: bool) -> anyhow::Result<ArrayRef> {
+    if scaled {
+        let axis = |i: usize| -> anyhow::Result<ArrayRef> {
+            let raw = c.raw_axis(i)?;
+            Ok(PrimitiveArray::new(Buffer::copy_from(&raw), Validity::NonNullable).into_array())
+        };
+        let storage = StructArray::from_fields(
+            [("x", axis(0)?), ("y", axis(1)?), ("z", axis(2)?)].as_slice(),
+        )?
+        .into_array();
+        let meta = crate::scaled_point::ScaleOffset { axes: c.transforms };
+        let ext = ExtDType::<crate::scaled_point::ScaledPoint>::try_new(
+            meta,
+            storage.dtype().clone(),
+        )?;
+        return Ok(ExtensionArray::try_new(ext.erased(), storage)?.into_array());
+    }
     let storage = StructArray::from_fields(
         [("x", prim!(&c.x)), ("y", prim!(&c.y)), ("z", prim!(&c.z))].as_slice(),
     )?
@@ -151,7 +178,23 @@ fn position_column(c: &Columns) -> anyhow::Result<ArrayRef> {
     Ok(ExtensionArray::try_new(ext.erased(), storage)?.into_array())
 }
 
-fn table(c: &Columns) -> anyhow::Result<ArrayRef> {
+pub fn table(
+    c: &Columns,
+    ordering: Option<(ArrayRef, Option<ArrayRef>)>,
+) -> anyhow::Result<ArrayRef> {
+    table_with(c, ordering, false)
+}
+
+/// [`table`], choosing how `position` is represented.
+///
+/// `scaled` stores LAS's own signed integers under `io.geovortex.point.scaled` instead of
+/// the `f64` product `vortex-geo` requires. Worth 2.7x to 3x on the position column of real
+/// survey data — see `EVIDENCE.txt` run 20 and `docs/upstream/geoarrow-integer-coordinates.md`.
+pub fn table_with(
+    c: &Columns,
+    ordering: Option<(ArrayRef, Option<ArrayRef>)>,
+    scaled: bool,
+) -> anyhow::Result<ArrayRef> {
     let returns = StructArray::from_fields(
         [
             ("number", prim!(&c.return_number)),
@@ -182,7 +225,7 @@ fn table(c: &Columns) -> anyhow::Result<ArrayRef> {
     .into_array();
 
     let mut owned: Vec<(String, ArrayRef)> = vec![
-        ("position".into(), position_column(c)?),
+        ("position".into(), position_column(c, scaled)?),
         ("intensity".into(), prim!(&c.intensity)),
         ("returns".into(), returns),
         ("classification".into(), prim!(&c.classification)),
@@ -209,6 +252,17 @@ fn table(c: &Columns) -> anyhow::Result<ArrayRef> {
     for (n, v) in &c.extra {
         owned.push((n.clone(), extra_col(v)));
     }
+    // The ordering columns are stored, not derived, per [[RFC-0001:C-COLUMNS]] 1 and 2:
+    // a derived value carries no zone statistics and therefore prunes nothing.
+    if let Some((level, morton)) = ordering {
+        owned.push(("level".into(), level));
+        // The Morton column is optional per [[RFC-0001:C-COLUMNS]] 5. Omitting it means
+        // omitting it — a constant placeholder would still cost a column of statistics
+        // and would misreport what the file carries.
+        if let Some(m) = morton {
+            owned.push(("morton".into(), m));
+        }
+    }
 
     let refs: Vec<(&str, ArrayRef)> =
         owned.iter().map(|(n, a)| (n.as_str(), a.clone())).collect();
@@ -216,7 +270,7 @@ fn table(c: &Columns) -> anyhow::Result<ArrayRef> {
 }
 
 /// Split an array into fixed-size chunks so the writer sees a real stream.
-fn chunk(array: ArrayRef, rows: Option<usize>) -> anyhow::Result<ArrayRef> {
+pub fn chunk(array: ArrayRef, rows: Option<usize>) -> anyhow::Result<ArrayRef> {
     let Some(rows) = rows.filter(|r| *r > 0 && *r < array.len()) else {
         return Ok(array);
     };
@@ -231,7 +285,41 @@ fn chunk(array: ArrayRef, rows: Option<usize>) -> anyhow::Result<ArrayRef> {
     Ok(vortex::array::arrays::ChunkedArray::try_new(chunks, dtype)?.into_array())
 }
 
-fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+/// Write options with the segment-size target under our control.
+///
+/// Shredding a 24-byte geometry column into three 8-byte axes does not change how many
+/// *bytes* the coalescing stage puts in a segment — it changes how many *rows*. At the
+/// default 1 MB target, an unshredded position column chunks at 49,152 rows and a shredded
+/// one at 131,072, so the two files prune at different granularities and a filter
+/// comparison between them measures the chunking as much as the layout. `VOPC_BLOCK_TARGET`
+/// (bytes) sets the byte target; `VOPC_BLOCK_ROWS` caps rows directly, which is the
+/// layout-independent way to match them.
+/// The configured cap on rows per data block, from `VOPC_BLOCK_ROWS`.
+#[must_use]
+pub fn block_row_cap() -> Option<usize> {
+    std::env::var("VOPC_BLOCK_ROWS")
+        .ok()
+        .map(|v| v.parse::<usize>().expect("VOPC_BLOCK_ROWS must be a row count"))
+}
+
+pub fn write_options(session: &VortexSession) -> vortex::file::VortexWriteOptions {
+    let opts = session.write_options();
+    let target = std::env::var("VOPC_BLOCK_TARGET")
+        .ok()
+        .map(|v| v.parse::<u64>().expect("VOPC_BLOCK_TARGET must be a byte count"));
+    let rows = block_row_cap();
+    if target.is_none() && rows.is_none() {
+        return opts;
+    }
+    let mut builder = vortex::file::WriteStrategyBuilder::default()
+        .with_data_block_row_maximum(rows);
+    if let Some(bytes) = target {
+        builder = builder.with_data_block_target_bytes(Some(bytes));
+    }
+    opts.with_strategy(builder.build())
+}
+
+pub fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -239,20 +327,85 @@ fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 }
 
 impl VortexArm {
-    fn scan(artifact: &Artifact, projection: Option<Expression>) -> anyhow::Result<ArrayRef> {
+    pub fn scan_filtered(
+        artifact: &Artifact,
+        projection: Option<Expression>,
+        filter: Option<Expression>,
+    ) -> anyhow::Result<ArrayRef> {
         let session = session();
-        let bytes = std::fs::read(&artifact.path)
-            .with_context(|| format!("reading {}", artifact.path.display()))?;
         let rt = runtime()?;
+        // Opened by path, not slurped into a buffer. Reading the whole file first and
+        // then projecting measures `read(2)` over the entire artifact no matter what the
+        // projection asks for, which is precisely the cost projection pushdown exists to
+        // avoid — so a buffer-backed arm reports the same time for one column as for
+        // thirty and hides the thing being measured.
         rt.block_on(async {
             let mut scan = session
                 .open_options()
-                .open_buffer(Buffer::copy_from(bytes.as_slice()).into_byte_buffer())?
+                .open_path(&artifact.path)
+                .await?
                 .scan()?;
+            if let Some(f) = filter {
+                scan = scan.with_filter(f);
+            }
             if let Some(p) = projection {
                 scan = scan.with_projection(p);
             }
             scan.into_array_stream()?.read_all().await
+        })
+        .context("scanning vortex file")
+    }
+
+    /// Scan with a projection and no filter.
+    pub fn scan(artifact: &Artifact, projection: Option<Expression>) -> anyhow::Result<ArrayRef> {
+        Self::scan_filtered(artifact, projection, None)
+    }
+
+    /// Scan and fold over the stream's chunks, one at a time, without collecting them.
+    ///
+    /// The difference from [`Self::scan_filtered`] is where the decoded bytes live, and it
+    /// is the difference between measuring this format and measuring an allocation.
+    /// `read_all` yields a `ChunkedArray` holding each block still encoded; calling
+    /// `execute::<PrimitiveArray>` on that canonicalises every chunk into ONE contiguous
+    /// buffer — 141 MB for a single `f64` axis on b1 — which is then walked once and
+    /// dropped. Nothing that large fits in any cache, so the walk misses to DRAM on every
+    /// line and the `memcpy` that built it misses again on the way in.
+    ///
+    /// The Parquet arm never builds such a buffer: it decodes a record batch, counts it,
+    /// and drops it, so its working set is one batch and stays resident. Folding chunk by
+    /// chunk asks the same question with the same memory shape, which is the only footing
+    /// on which the two numbers compare. See `EVIDENCE.txt` run 35.
+    pub fn scan_fold<T, F>(
+        artifact: &Artifact,
+        projection: Option<Expression>,
+        filter: Option<Expression>,
+        init: T,
+        mut f: F,
+    ) -> anyhow::Result<T>
+    where
+        F: FnMut(T, ArrayRef, &mut ExecutionCtx) -> anyhow::Result<T>,
+    {
+        let session = session();
+        let rt = runtime()?;
+        rt.block_on(async {
+            let mut scan = session
+                .open_options()
+                .open_path(&artifact.path)
+                .await?
+                .scan()?;
+            if let Some(filter) = filter {
+                scan = scan.with_filter(filter);
+            }
+            if let Some(projection) = projection {
+                scan = scan.with_projection(projection);
+            }
+            let mut stream = std::pin::pin!(scan.into_array_stream()?);
+            let mut ctx = session.create_execution_ctx();
+            let mut acc = init;
+            while let Some(chunk) = futures::TryStreamExt::try_next(&mut stream).await? {
+                acc = f(acc, chunk, &mut ctx)?;
+            }
+            anyhow::Ok(acc)
         })
         .context("scanning vortex file")
     }
@@ -269,15 +422,14 @@ impl Arm for VortexArm {
 
     fn build(&self, source: &Path, out_dir: &Path) -> anyhow::Result<Artifact> {
         let columns = Columns::from_las(source)?;
-        let array = chunk(table(&columns)?, self.chunk_rows)?;
+        let array = chunk(table(&columns, None)?, self.chunk_rows)?;
         let path = out_dir.join(format!("{}.vortex", self.name));
 
         let session = session();
         let rt = runtime()?;
         let mut bytes = ByteBufferMut::empty();
         rt.block_on(async {
-            session
-                .write_options()
+            write_options(&session)
                 .write(&mut bytes, array.to_array_stream())
                 .await
         })
@@ -348,80 +500,218 @@ impl Arm for VortexArm {
             QueryCase::TreeIdHistogram => Some(get_item("tree_id", root())),
             QueryCase::LodRefine => Some(get_item("position", root())),
         };
-        let session = session();
-        let mut ctx = session.create_execution_ctx();
-        let projected = Self::scan(artifact, projection)?;
-
+        // Every case folds over the scan's chunks. Collecting the scan and canonicalising
+        // it whole would build one buffer the size of the projected column — 141 MB for a
+        // single `f64` axis on b1 — and walk it once; see `Self::scan_fold`.
         Ok(match case {
-            QueryCase::FullScan => projected.len() as u64,
-            QueryCase::WindowLod | QueryCase::HeightBandZ => {
-                let ext = projected.execute::<ExtensionArray>(&mut ctx)?;
-                let storage = ext.storage_array().clone().execute::<StructArray>(&mut ctx)?;
-                let axis = |n: &str| -> anyhow::Result<Vec<f64>> {
-                    let f = field(&storage, n).with_context(|| format!("no {n}"))?;
-                    Ok(f.execute::<PrimitiveArray>(&mut session.create_execution_ctx())?
-                        .as_slice::<f64>()
-                        .to_vec())
-                };
-                if case == QueryCase::HeightBandZ {
-                    axis("z")?.iter().filter(|v| in_height_band(**v as f32)).count() as u64
-                } else {
-                    let (x, y) = (axis("x")?, axis("y")?);
-                    (0..x.len()).filter(|i| window.contains(x[*i], y[*i])).count() as u64
-                }
+            // Materialised, not counted off the footer. See `decode_chunk`.
+            QueryCase::FullScan => {
+                Self::scan_fold(artifact, projection, None, 0u64, |acc, chunk, ctx| {
+                    Ok(acc + decode_chunk(chunk, ctx)?)
+                })?
             }
+
+            // No level column in this arm: file order carries no hierarchy, so a
+            // refinement costs the full window at every step. That is the arm's honest
+            // answer, and the multiplier says so rather than hiding it.
+            QueryCase::WindowLod | QueryCase::HeightBandZ | QueryCase::LodRefine => {
+                let hits = Self::scan_fold(
+                    artifact,
+                    projection,
+                    None,
+                    0u64,
+                    |acc, chunk, ctx| {
+                        let ext = chunk.execute::<ExtensionArray>(ctx)?;
+                        let storage =
+                            ext.storage_array().clone().execute::<StructArray>(ctx)?;
+                        let axis = |n: &str, ctx: &mut ExecutionCtx| {
+                            field(&storage, n)
+                                .with_context(|| format!("no {n}"))
+                                .and_then(|f| Ok(f.execute::<PrimitiveArray>(ctx)?))
+                        };
+                        let n = if case == QueryCase::HeightBandZ {
+                            let z = axis("z", ctx)?;
+                            z.as_slice::<f64>()
+                                .iter()
+                                .filter(|v| in_height_band(**v as f32))
+                                .count()
+                        } else {
+                            let x = axis("x", ctx)?;
+                            let y = axis("y", ctx)?;
+                            let (xs, ys) = (x.as_slice::<f64>(), y.as_slice::<f64>());
+                            (0..xs.len()).filter(|i| window.contains(xs[*i], ys[*i])).count()
+                        };
+                        Ok(acc + n as u64)
+                    },
+                )?;
+                if case == QueryCase::LodRefine { hits * crate::LOD_REFINE_STEPS } else { hits }
+            }
+
             QueryCase::ClassificationGround => {
-                count_u8(Some(projected), &mut ctx, |v| v == CLASSIFICATION_GROUND)?
+                Self::scan_fold(artifact, projection, None, 0u64, |acc, chunk, ctx| {
+                    Ok(acc + count_u8(Some(chunk), ctx, |v| v == CLASSIFICATION_GROUND)?)
+                })?
             }
-            QueryCase::HeightAboveGround => count_f32(Some(projected), &mut ctx, in_height_band)?,
+            QueryCase::HeightAboveGround => {
+                Self::scan_fold(artifact, projection, None, 0u64, |acc, chunk, ctx| {
+                    Ok(acc + count_f32(Some(chunk), ctx, in_height_band)?)
+                })?
+            }
             QueryCase::Verticality => {
-                count_f32(Some(projected), &mut ctx, |v| v > VERTICALITY_THRESHOLD)?
+                Self::scan_fold(artifact, projection, None, 0u64, |acc, chunk, ctx| {
+                    Ok(acc + count_f32(Some(chunk), ctx, |v| v > VERTICALITY_THRESHOLD)?)
+                })?
             }
-            QueryCase::TreeIdHistogram => tree_id_stats(Some(projected), &mut ctx)?.0,
-            QueryCase::LodRefine => {
-                // No level column in this arm either: file order carries no hierarchy,
-                // so the refinement costs the full window at every step.
-                let ext = projected.execute::<ExtensionArray>(&mut ctx)?;
-                let storage = ext.storage_array().clone().execute::<StructArray>(&mut ctx)?;
-                let axis = |n: &str| -> anyhow::Result<Vec<f64>> {
-                    let f = field(&storage, n).with_context(|| format!("no {n}"))?;
-                    Ok(f.execute::<PrimitiveArray>(&mut session.create_execution_ctx())?
-                        .as_slice::<f64>()
-                        .to_vec())
-                };
-                let (x, y) = (axis("x")?, axis("y")?);
-                (0..x.len()).filter(|i| window.contains(x[*i], y[*i])).count() as u64
-                    * crate::LOD_REFINE_STEPS
-            }
+            // Only the distinct set crosses a chunk boundary; the column never exists whole.
+            QueryCase::TreeIdHistogram => Self::scan_fold(
+                artifact,
+                projection,
+                None,
+                std::collections::HashSet::new(),
+                |mut seen, chunk, ctx| {
+                    let p = chunk.execute::<PrimitiveArray>(ctx)?;
+                    seen.extend(p.as_slice::<u32>().iter().copied());
+                    Ok(seen)
+                },
+            )?
+            .len() as u64,
         })
     }
 }
 
 /// An optional column by name; absent columns yield `None` rather than an error, so a
 /// file legitimately missing an Extra Bytes attribute reports zero rather than failing.
-fn field(s: &StructArray, name: &str) -> Option<ArrayRef> {
+pub fn field(s: &StructArray, name: &str) -> Option<ArrayRef> {
     s.unmasked_field_by_name(name).ok().cloned()
+}
+
+/// Force every leaf column of one chunk into canonical form, and report its row count.
+///
+/// This exists so that `full_scan` is the same question for a Vortex arm as for the
+/// others. A Vortex scan is lazy, so `scan(...).len()` takes the row count off the footer
+/// and DECODES NOTHING, while LAZ answers by decoding every record and Parquet by reading
+/// every column. Counting that way made the Vortex arms look 2,800x cheaper than LAZ while
+/// doing no work at all — no format reads the same data 2,800 times more cheaply, which is
+/// how `EVIDENCE.txt` run 29 caught it.
+///
+/// Canonicalising the chunk is not enough by itself. A canonical struct may still hold ALP-
+/// or bit-packed children, and an extension column keeps its storage one level further
+/// down again, so both are walked to the leaves. Anything less would leave a column
+/// undecoded and quietly restore the same defect in a smaller form.
+///
+/// # Errors
+/// Propagates decode failure.
+pub fn decode_chunk(chunk: ArrayRef, ctx: &mut ExecutionCtx) -> anyhow::Result<u64> {
+    let rows = chunk.len() as u64;
+    decode_every_leaf(chunk, ctx)?;
+    Ok(rows)
+}
+
+fn decode_every_leaf(array: ArrayRef, ctx: &mut ExecutionCtx) -> anyhow::Result<()> {
+    match array.execute::<::vortex::array::Canonical>(ctx)? {
+        ::vortex::array::Canonical::Struct(s) => {
+            for child in s.unmasked_fields().iter() {
+                decode_every_leaf(child.clone(), ctx)?;
+            }
+        }
+        ::vortex::array::Canonical::Extension(e) => {
+            decode_every_leaf(e.storage_array().clone(), ctx)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn in_height_band(v: f32) -> bool {
     f64::from(v) >= HEIGHT_BAND.0 && f64::from(v) <= HEIGHT_BAND.1
 }
 
-fn position_axes(
+/// Unwrap an extension array to its struct storage.
+pub fn storage_of(
+    ext: &::vortex::array::Array<::vortex::array::arrays::Extension>,
+    ctx: &mut ExecutionCtx,
+) -> anyhow::Result<StructArray> {
+    Ok(ext.storage_array().clone().execute::<StructArray>(ctx)?)
+}
+
+/// Resolve a `position` column to its `Struct<x, y, z>` whether or not it is tagged with
+/// the geometry extension type.
+///
+/// The shredded arm stores the storage struct directly, so every reader has to cope with
+/// both shapes; branching on the dtype rather than on the arm's configuration keeps the
+/// query code identical across arms, which is what makes their timings comparable.
+pub fn position_storage(
+    pos: ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> anyhow::Result<StructArray> {
+    if pos.dtype().is_extension() {
+        let ext = pos.execute::<ExtensionArray>(ctx)?;
+        return Ok(ext.storage_array().clone().execute::<StructArray>(ctx)?);
+    }
+    Ok(pos.execute::<StructArray>(ctx)?)
+}
+
+/// The `(scale, offset)` a position column decodes with, or `None` if it stores `f64`.
+///
+/// Read from the column's own dtype rather than passed in: a file states its transform, and
+/// a reader that has to be told it separately can be told the wrong one.
+#[must_use]
+pub fn position_transform(pos: &ArrayRef) -> Option<[(f64, f64); 3]> {
+    let ext = pos.dtype().as_extension_opt()?;
+    ext.metadata_opt::<crate::scaled_point::ScaledPoint>()
+        .map(|m| m.axes)
+}
+
+/// The `(scale, offset)` triple an integral position column decodes with, read from the
+/// file's FOOTER.
+///
+/// No column data is read at all. The transform is metadata on the position column's
+/// dtype, but the obvious route to it — `scan(artifact, None)?.execute::<StructArray>()`
+/// and then look at the field — MATERIALISES EVERY COLUMN OF THE FILE to fetch three pairs
+/// of `f64`. The integer arms were doing exactly that on every `height_band_z` query, and
+/// it, rather than `decode_axis`, is most of why they measured twice the `f64` arm. See
+/// `EVIDENCE.txt` run 38.
+///
+/// # Errors
+/// Propagates failure to open the file or read its footer.
+pub fn axis_transform_of(artifact: &Artifact) -> anyhow::Result<Option<[(f64, f64); 3]>> {
+    let session = session();
+    let rt = runtime()?;
+    let dtype = rt.block_on(async {
+        anyhow::Ok(session.open_options().open_path(&artifact.path).await?.dtype().clone())
+    })?;
+    Ok(dtype.as_struct_fields().field("position").and_then(|pos| {
+        pos.as_extension_opt()
+            .and_then(|e| e.metadata_opt::<crate::scaled_point::ScaledPoint>())
+            .map(|m| m.axes)
+    }))
+}
+
+pub fn position_axes(
     s: &StructArray,
     ctx: &mut ExecutionCtx,
 ) -> anyhow::Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
     let pos = field(s, "position").context("no position column")?;
-    let storage = pos
-        .execute::<ExtensionArray>(ctx)?
-        .storage_array()
-        .clone()
-        .execute::<StructArray>(ctx)?;
-    let mut axis = |name: &str| -> anyhow::Result<Vec<f64>> {
+    let transform = position_transform(&pos);
+    let storage = position_storage(pos, ctx)?;
+    let mut axis = |name: &str, i: usize| -> anyhow::Result<Vec<f64>> {
         let f = field(&storage, name).with_context(|| format!("no {name}"))?;
-        Ok(f.execute::<PrimitiveArray>(ctx)?.as_slice::<f64>().to_vec())
+        let p = f.execute::<PrimitiveArray>(ctx)?;
+        Ok(match transform {
+            Some(t) => decode_axis(&p, t[i]),
+            None => p.as_slice::<f64>().to_vec(),
+        })
     };
-    Ok((axis("x")?, axis("y")?, axis("z")?))
+    Ok((axis("x", 0)?, axis("y", 1)?, axis("z", 2)?))
+}
+
+/// Decode one stored axis into coordinates, applying `(scale, offset)` if it is integral.
+#[must_use]
+pub fn decode_axis(p: &PrimitiveArray, (scale, offset): (f64, f64)) -> Vec<f64> {
+    p.as_slice::<i32>()
+        .iter()
+        .map(|raw| f64::from(*raw) * scale + offset)
+        .collect()
 }
 
 fn count_u8(

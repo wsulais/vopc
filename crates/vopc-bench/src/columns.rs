@@ -20,7 +20,7 @@ use crate::extra::ExtraLayout;
 use crate::extra::ExtraValues;
 
 /// Every column the profile requires, decoded from a LAS source.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Columns {
     /// Coordinates, kept as three parallel vectors because every consumer regroups
     /// them differently — Arrow wants a struct, the geometry type wants a struct of
@@ -69,9 +69,75 @@ pub struct Columns {
     pub blue: Vec<u16>,
     /// One column per Extra Bytes descriptor, in descriptor order.
     pub extra: Vec<(String, ExtraValues)>,
+    /// The source's `(scale, offset)` per axis, in x, y, z order.
+    ///
+    /// LAS does not store coordinates as `f64`. It stores a signed 32-bit integer per axis
+    /// and a header transform, and the `f64` this struct carries is the *product*. Keeping
+    /// the transform makes the integers recoverable, which is the difference between
+    /// storing a coordinate and storing an arithmetic result — and, on high-precision
+    /// survey data, most of the file. See `EVIDENCE.txt` run 19.
+    pub transforms: [(f64, f64); 3],
+}
+
+impl Default for Columns {
+    fn default() -> Self {
+        Self {
+            x: Vec::new(),
+            y: Vec::new(),
+            z: Vec::new(),
+            intensity: Vec::new(),
+            return_number: Vec::new(),
+            return_count: Vec::new(),
+            classification: Vec::new(),
+            synthetic: Vec::new(),
+            key_point: Vec::new(),
+            withheld: Vec::new(),
+            overlap: Vec::new(),
+            scan_angle: Vec::new(),
+            scan_direction: Vec::new(),
+            edge_of_flight_line: Vec::new(),
+            scanner_channel: Vec::new(),
+            user_data: Vec::new(),
+            point_source_id: Vec::new(),
+            gps_time: Vec::new(),
+            red: Vec::new(),
+            green: Vec::new(),
+            blue: Vec::new(),
+            extra: Vec::new(),
+            // An identity transform, so a `Columns` built by hand behaves as if its
+            // coordinates were already raw.
+            transforms: [(1.0, 0.0); 3],
+        }
+    }
 }
 
 impl Columns {
+    /// The raw signed integers LAS actually stores, for one axis.
+    ///
+    /// # Errors
+    /// Fails if any value does not round-trip exactly, which would mean the `f64` column
+    /// did not come from an integer at this transform and integer storage would be lossy.
+    pub fn raw_axis(&self, axis: usize) -> anyhow::Result<Vec<i32>> {
+        let (scale, offset) = self.transforms[axis];
+        let values = [&self.x, &self.y, &self.z][axis];
+        let mut out = Vec::with_capacity(values.len());
+        for (i, v) in values.iter().enumerate() {
+            let raw = ((v - offset) / scale).round();
+            anyhow::ensure!(
+                raw >= f64::from(i32::MIN) && raw <= f64::from(i32::MAX),
+                "coordinate {v} on axis {axis} is outside i32 at this transform"
+            );
+            let raw = raw as i32;
+            anyhow::ensure!(
+                (f64::from(raw) * scale + offset).to_bits() == v.to_bits(),
+                "row {i} axis {axis}: {v} does not round-trip through the header transform \
+                 (scale {scale}, offset {offset}); integer storage would be lossy"
+            );
+            out.push(raw);
+        }
+        Ok(out)
+    }
+
     /// Rows decoded.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -112,6 +178,55 @@ impl Columns {
         min_x.is_finite().then_some((min_x, min_y, max_x, max_y))
     }
 
+    /// Reorder every column by a permutation of row indices.
+    ///
+    /// Every column moves together or none does — an attribute left in input order while
+    /// positions are sorted would silently attach the wrong values to the wrong points,
+    /// and nothing downstream could detect it.
+    #[must_use]
+    pub fn reorder(&self, order: &[u32]) -> Self {
+        let take = |v: &Vec<f64>| -> Vec<f64> {
+            if v.is_empty() { Vec::new() } else { order.iter().map(|i| v[*i as usize]).collect() }
+        };
+        let take_u16 = |v: &Vec<u16>| -> Vec<u16> {
+            if v.is_empty() { Vec::new() } else { order.iter().map(|i| v[*i as usize]).collect() }
+        };
+        let take_u8 = |v: &Vec<u8>| -> Vec<u8> {
+            if v.is_empty() { Vec::new() } else { order.iter().map(|i| v[*i as usize]).collect() }
+        };
+        let take_i16 = |v: &Vec<i16>| -> Vec<i16> {
+            if v.is_empty() { Vec::new() } else { order.iter().map(|i| v[*i as usize]).collect() }
+        };
+        let take_bool = |v: &Vec<bool>| -> Vec<bool> {
+            if v.is_empty() { Vec::new() } else { order.iter().map(|i| v[*i as usize]).collect() }
+        };
+        Self {
+            x: take(&self.x),
+            y: take(&self.y),
+            z: take(&self.z),
+            intensity: take_u16(&self.intensity),
+            return_number: take_u8(&self.return_number),
+            return_count: take_u8(&self.return_count),
+            classification: take_u8(&self.classification),
+            synthetic: take_bool(&self.synthetic),
+            key_point: take_bool(&self.key_point),
+            withheld: take_bool(&self.withheld),
+            overlap: take_bool(&self.overlap),
+            scan_angle: take_i16(&self.scan_angle),
+            scan_direction: take_bool(&self.scan_direction),
+            edge_of_flight_line: take_bool(&self.edge_of_flight_line),
+            scanner_channel: take_u8(&self.scanner_channel),
+            user_data: take_u8(&self.user_data),
+            point_source_id: take_u16(&self.point_source_id),
+            gps_time: take(&self.gps_time),
+            red: take_u16(&self.red),
+            green: take_u16(&self.green),
+            blue: take_u16(&self.blue),
+            extra: self.extra.iter().map(|(n, v)| (n.clone(), v.reorder(order))).collect(),
+            transforms: self.transforms,
+        }
+    }
+
     /// Decode a LAS or LAZ file into columns.
     ///
     /// # Errors
@@ -129,6 +244,10 @@ impl Columns {
             format.to_u8().unwrap_or(0)
         );
 
+        let t = *reader.header().transforms();
+        let transforms =
+            [(t.x.scale, t.x.offset), (t.y.scale, t.y.offset), (t.z.scale, t.z.offset)];
+
         let layout = ExtraLayout::from_header(reader.header())?;
         let n = usize::try_from(reader.header().number_of_points()).unwrap_or(usize::MAX);
         let data = reader.read_all().context("decoding LAZ point records")?;
@@ -137,6 +256,7 @@ impl Columns {
             x: Vec::with_capacity(n),
             y: Vec::with_capacity(n),
             z: Vec::with_capacity(n),
+            transforms,
             ..Self::default()
         };
         let mut extra = layout.new_columns(n);

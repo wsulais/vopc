@@ -30,11 +30,15 @@ what happens when the claim does not hold.
    - the declared per-level row counts sum to the file's row count;
    - the level column's per-zone values are non-decreasing over the file in storage
      order, tested as `zone[i].max <= zone[i+1].min`;
-   - the Morton column's per-zone values are non-decreasing within each level,
-     tested as `zone[i].max <= zone[i+1].min` over each maximal run of zones whose
-     level minimum equals their level maximum;
-   - for each zone, the range of cell codes implied by the position column's
-     per-zone bounding box contains that zone's Morton range, per `C-COLUMNS` 5;
+   - the position column's per-zone bounding boxes are spatially ordered: the cell
+     containing each zone's bounding box, taken at the coarsest level at which one
+     cell contains it, is non-decreasing over each maximal run of zones whose level
+     minimum equals their level maximum;
+   - where a Morton column is present, its per-zone values are non-decreasing within
+     each level, tested as `zone[i].max <= zone[i+1].min` over the same runs;
+   - where a Morton column is present, the range of cell codes implied by each zone's
+     position bounding box, truncated to the declared key precision, contains that
+     zone's Morton range, per `C-COLUMNS` 5;
    - on every axis, the declared level-0 bounding box reaches within one level-1
      cell edge of the union of the declared per-level bounding boxes, per
      `C-ORDER` 3;
@@ -76,6 +80,14 @@ a straddling zone's Morton minimum and maximum sit on opposite sides of a reset 
 so including it would make the check fail on correct files. Excluding it leaves a
 small blind spot at each level boundary, which is the honest trade: the alternative
 is a check no conforming file passes.
+
+The ordering check is stated over the position column's bounding boxes rather than
+over Morton values, so that it holds for a file carrying no Morton column at all. It
+is the weaker of the two — two orderings that produce the same sequence of bounding
+boxes are indistinguishable to it — and it is the one that is always available, since
+the bounding box is a statistic the host contributes for any geometry column. Where a
+Morton column *is* present the stronger checks apply as well, which is the point of
+declaring a key precision: a file is held to exactly the guarantee it claims.
 
 Item (6) exists because the geometry bounding-box aggregate is contributed by
 session registration rather than by the file format. A file written without the

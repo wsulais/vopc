@@ -52,8 +52,27 @@ impl Axis {
 /// A Morton curve over up to three axes with independent bit allocations.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Curve {
+    /// Which curve orders the cells. Defaults to Z-order.
+    pub kind: CurveKind,
     /// Per-axis allocations, in `x`, `y`, `z` order.
     pub axes: [Axis; 3],
+}
+
+/// Which space-filling curve orders the cells.
+///
+/// Both are hierarchical in the same way — the top `3k` bits of a key name the level-`k`
+/// cell — so `prefix`, level assignment and everything built on them are indifferent to the
+/// choice. What differs is locality *within* a level: Z-order jumps the full width of the
+/// cube whenever a high-order bit flips, where Hilbert's successive cells always share a
+/// face. Fewer, shorter jumps should mean tighter per-zone bounding boxes and smoother
+/// coordinate deltas, at the cost of a more expensive encode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CurveKind {
+    /// Z-order: interleave the axis bits. One shift and mask per bit.
+    #[default]
+    Morton,
+    /// Hilbert order, via Skilling's transform.
+    Hilbert,
 }
 
 impl Curve {
@@ -76,28 +95,46 @@ impl Curve {
     /// worse than an isotropic one on exactly the thin data it exists to serve.
     #[must_use]
     pub fn encode(&self, x: f64, y: f64, z: f64) -> u64 {
-        let q = [
+        let mut q = [
             self.axes[0].quantise(x),
             self.axes[1].quantise(y),
             self.axes[2].quantise(z),
         ];
+        if self.kind == CurveKind::Hilbert {
+            // Skilling's transform needs every axis the same width, so a short axis is
+            // shifted up to the widest and its low bits read as zero. That is the same
+            // MSB-alignment the interleave below performs, applied before the transform
+            // rather than during it.
+            let width = self.axes.iter().map(|a| a.bits).max().unwrap_or(0);
+            for (i, axis) in self.axes.iter().enumerate() {
+                q[i] <<= width - axis.bits;
+            }
+            skilling_transform(&mut q, width);
+        }
         let mut key = 0u64;
         let mut emitted = 0u32;
         let max_bits = self.axes.iter().map(|a| a.bits).max().unwrap_or(0);
 
         for level in 0..max_bits {
             for (axis_idx, axis) in self.axes.iter().enumerate() {
-                if level >= axis.bits {
+                // A Hilbert key is the transpose of all three transformed axes at the full
+                // width; dropping a short axis's bits here would drop bits the transform
+                // has already mixed across axes.
+                let width = if self.kind == CurveKind::Hilbert { max_bits } else { axis.bits };
+                if level >= width {
                     continue;
                 }
                 // The level-th bit of this axis, counting from its most significant.
-                let shift = axis.bits - 1 - level;
+                let shift = width - 1 - level;
                 let bit = (q[axis_idx] >> shift) & 1;
                 key = (key << 1) | u64::from(bit);
                 emitted += 1;
             }
         }
-        debug_assert_eq!(emitted, self.total_bits());
+        debug_assert!(
+            self.kind == CurveKind::Hilbert || emitted == self.total_bits(),
+            "Z-order must emit exactly the allocated bits"
+        );
         key
     }
 
@@ -146,7 +183,7 @@ mod tests {
 
     fn iso(bits: u8) -> Curve {
         let axis = Axis { bits, min: 0.0, max: 1.0 };
-        Curve { axes: [axis; 3] }
+        Curve { kind: Default::default(), axes: [axis; 3] }
     }
 
     #[test]
@@ -161,6 +198,7 @@ mod tests {
     #[test]
     fn zero_bit_axis_degenerates_to_2d() {
         let curve = Curve {
+            kind: Default::default(),
             axes: [
                 Axis { bits: 8, min: 0.0, max: 1.0 },
                 Axis { bits: 8, min: 0.0, max: 1.0 },
@@ -194,6 +232,7 @@ mod tests {
     #[test]
     fn anisotropic_prefix_bits_are_not_three_per_level() {
         let curve = Curve {
+            kind: Default::default(),
             axes: [
                 Axis { bits: 8, min: 0.0, max: 1.0 },
                 Axis { bits: 8, min: 0.0, max: 1.0 },
@@ -213,5 +252,121 @@ mod tests {
         let lo = curve.encode(0.1, 0.5, 0.5);
         let hi = curve.encode(0.9, 0.5, 0.5);
         assert!(lo < hi);
+    }
+}
+
+/// Skilling's transform: axes in, Hilbert transpose out.
+///
+/// From John Skilling, "Programming the Hilbert curve" (AIP Conf. Proc. 707, 2004). After
+/// it runs, interleaving the words most-significant-bit first gives the Hilbert index; the
+/// interleave itself is the same one Z-order uses, which is why only this step differs.
+///
+/// `width` is the number of bits each word carries; all three must already be equal.
+fn skilling_transform(x: &mut [u32; 3], width: u8) {
+    if width == 0 {
+        return;
+    }
+    let n = x.len();
+
+    // Inverse undo: walk the bits from the second-most-significant down, reflecting or
+    // exchanging so that each sub-cube is entered on a face shared with the previous one.
+    let mut q: u32 = 1 << (width - 1);
+    while q > 1 {
+        let p = q - 1;
+        for i in 0..n {
+            if x[i] & q != 0 {
+                x[0] ^= p;
+            } else {
+                let t = (x[0] ^ x[i]) & p;
+                x[0] ^= t;
+                x[i] ^= t;
+            }
+        }
+        q >>= 1;
+    }
+
+    // Gray encode, so that consecutive indices differ in one bit.
+    for i in 1..n {
+        x[i] ^= x[i - 1];
+    }
+    let mut t: u32 = 0;
+    let mut q: u32 = 1 << (width - 1);
+    while q > 1 {
+        if x[n - 1] & q != 0 {
+            t ^= q - 1;
+        }
+        q >>= 1;
+    }
+    for v in x.iter_mut() {
+        *v ^= t;
+    }
+}
+
+#[cfg(test)]
+mod hilbert_tests {
+    use super::*;
+
+    fn hilbert(bits: u8) -> Curve {
+        Curve {
+            kind: CurveKind::Hilbert,
+            axes: [
+                Axis { bits, min: 0.0, max: 1.0 },
+                Axis { bits, min: 0.0, max: 1.0 },
+                Axis { bits, min: 0.0, max: 1.0 },
+            ],
+        }
+    }
+
+    /// The defining property: consecutive indices are adjacent cells.
+    ///
+    /// This is what Z-order does not guarantee and what the whole experiment rides on — a
+    /// Hilbert key that jumps has no advantage over a Morton one.
+    #[test]
+    fn successive_cells_share_a_face() {
+        let c = hilbert(3);
+        let n = 8u32;
+        let step = 1.0 / f64::from(n);
+        let centre = |i: u32| (f64::from(i) + 0.5) * step;
+
+        // Every cell, keyed and sorted by key: consecutive entries must be one step apart
+        // on exactly one axis.
+        let mut keyed: Vec<(u64, [u32; 3])> = Vec::new();
+        for x in 0..n {
+            for y in 0..n {
+                for z in 0..n {
+                    keyed.push((c.encode(centre(x), centre(y), centre(z)), [x, y, z]));
+                }
+            }
+        }
+        keyed.sort_unstable();
+        assert_eq!(keyed.len(), (n * n * n) as usize);
+
+        for pair in keyed.windows(2) {
+            let (a, b) = (pair[0].1, pair[1].1);
+            let d: u32 = (0..3).map(|i| a[i].abs_diff(b[i])).sum();
+            assert_eq!(
+                d, 1,
+                "cells {a:?} and {b:?} are consecutive in Hilbert order but not adjacent"
+            );
+        }
+    }
+
+    /// Every cell gets a distinct key, so the ordering is a permutation and no point is
+    /// silently merged with another.
+    #[test]
+    fn the_mapping_is_a_bijection() {
+        let c = hilbert(4);
+        let n = 16u32;
+        let step = 1.0 / f64::from(n);
+        let centre = |i: u32| (f64::from(i) + 0.5) * step;
+        let mut keys: Vec<u64> = (0..n)
+            .flat_map(|x| (0..n).flat_map(move |y| (0..n).map(move |z| (x, y, z))))
+            .map(|(x, y, z)| c.encode(centre(x), centre(y), centre(z)))
+            .collect();
+        keys.sort_unstable();
+        let before = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), before, "two cells share a Hilbert key");
+        assert_eq!(*keys.last().unwrap(), (before - 1) as u64, "keys are not dense");
     }
 }

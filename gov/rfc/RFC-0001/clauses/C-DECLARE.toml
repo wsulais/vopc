@@ -32,7 +32,8 @@ the `z` pair omitted where the position column has no `z`.
   ],
   "position_column": "position",
   "level_column": "level",
-  "morton_column": "morton",
+  "morton_column": null,
+  "key_precision": 0,
   "level_semantics": "lod",
   "levels": [
     {"level": 0, "rows": 12403, "bbox": [0.01, 0.02, 0.01, 31.98, 31.99, 1.83]},
@@ -64,8 +65,13 @@ the `z` pair omitted where the position column has no `z`.
      the axis order MUST be the order in which `C-KEY` 2 interleaves them.
    - The mapping from a coordinate to a cell index is fixed by `C-KEY` 1; nothing
      further about it may be declared or assumed.
-4. The declaration MUST name the position column, the level column and the Morton
-   column.
+4. The declaration MUST name the position column and the level column, and MUST state
+   whether a Morton column is present.
+   - `morton_column` MUST be the column's name where one is present and `null` where
+     none is.
+   - `key_precision` MUST be the number of leading key bits the Morton column carries,
+     and MUST be `0` where no Morton column is present.
+   - A non-zero `key_precision` MUST NOT exceed the total bit allocation of (3).
 5. The declaration MUST state whether cell-aligned partitioning per `C-ALIGN` is
    claimed, using `null` for "not claimed" and an integer level for "claimed at
    level k".
@@ -108,6 +114,12 @@ the z span gives a comparable cell there. An allocation whose cells are far fine
 than the source quantisation buys nothing and would misrepresent what anisotropy is
 for — matching subdivision to the data's shape, not spending bits on precision the
 data does not carry.
+
+Item (4)'s `key_precision` is what makes the Morton column's cost a declared choice
+rather than a fixed tax. The column is optional per `C-COLUMNS` 5, and a file that
+carries a truncated key is saying exactly how much cell identity it can be held to —
+which is what lets a reader verify precisely that much and no more, instead of either
+trusting an undeclared precision or demanding the full key from every file.
 
 Item (7) is the boundary against duplication, and the coordinate reference system is
 the case that motivated it. The host's geometry types already carry a reference

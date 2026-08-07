@@ -373,3 +373,2620 @@ SUITE
       - a COPC build is lossless OR refuses, never silently short   [passing]
       - the hierarchy beats flat refinement by >10x                 [passing]
       - a level prefix is a strict subset of full detail            [ignored, open]
+
+
+Run 6 — 2026-08-05 — arm 4a lands; selectivity matched, size lost
+-----------------------------------------------------------------
+
+    arm                     bytes      B/pt   lod_refine
+    0-laz              83,176,275     14.78    1,285,640
+    1-copc            unavailable (nondeterministic point loss; build refused)
+    2-parquet          98,849,910     17.57    1,285,640
+    3-vortex          102,295,872     18.18    1,285,640
+    3s-vortex-1chunk  102,295,872     18.18    1,285,640
+    4a-ordering-only  119,229,908     21.19       32,822
+
+    full_scan = 5,627,177 on every available arm. The ordering is a permutation and
+    the file proves it: nothing lost writing out and reading back.
+
+SELECTIVITY: MATCHED, AND THE PREDICTION HELD
+
+    4a returns 32,822 rows against COPC's 30,929 — 1.06x, the fidelity parity the
+    cost comparison needs. This is the number predicted in run 5 from
+    LevelAssignment alone, reproduced through an actual file. The in-memory model
+    was sound.
+
+    Against the flat arms it is a 39x reduction (1,285,640 -> 32,822), achieved with
+    the UNMODIFIED host writer: no custom layout strategy, no boundary alignment,
+    two extra ordinary columns and a sort. That is [[RFC-0001]]'s core claim
+    demonstrated.
+
+SIZE: THE ORDERING COSTS 17 MB, AND THAT WAS NOT PREDICTED
+
+    4a is the LARGEST artifact measured — +43% over LAZ, and +16.6 MB (+16%) over
+    arm 3, which is the same data in the same format WITHOUT the ordering.
+
+    The two ordering columns are 9 B/point raw (u8 + u64), 50 MB uncompressed. They
+    compress well — the whole delta is 16.9 MB, about 3 B/point — so they are not
+    the entire story, and part of the cost is elsewhere.
+
+    The likely second cause runs against a stated expectation.
+    docs/findings/dataset-block003.md predicted the ordering would IMPROVE attribute
+    compression, because tree_id and seed_id are segmentation labels over spatially
+    compact regions and would run-length encode better once sorted spatially. That
+    may still hold for those two columns. But sorting by (level, morton) SCRAMBLES
+    attributes whose natural order is temporal — gps_time above all, which in file
+    order is near-monotonic and delta-encodes almost to nothing, and which Morton
+    order randomises.
+
+    NOT YET ISOLATED. Per-column sizes would settle it immediately and arm 4a does
+    not report them; arm 2 does, via the Parquet column index. This is the next
+    measurement, and it decides whether the fix is cheap (store gps_time
+    differently) or structural.
+
+    Note this does not touch the coordinate question: run 4 established that f64
+    positions compress to 3.34 B/point, well under packed i32, so position is not
+    where the bytes are going.
+
+STATUS OF THE COMPARISON
+
+    Selectivity parity is established. Cost is not yet comparable: bytes favour every
+    other arm, and no timings exist for arms 2, 3 or 4a. Byte-read instrumentation —
+    the thing the fidelity-matched protocol actually needs — remains unbuilt.
+
+
+Run 7 — 2026-08-05 — where the 16.9 MB goes
+-------------------------------------------
+
+Each column written alone against a constant background, in file order and in
+(level, morton) order. Constant columns compress to nothing, so each file measures
+one column and little else.
+
+    column               file order   morton order      delta
+    position               22010944       18706336   -3304608
+    intensity              11261264       11261264         +0
+    classification          1290008         823024    -466984
+    gps_time                      0              0         +0
+    point_source_id               0              0         +0
+    user_data                     0              0         +0
+    scan_angle                    0              0         +0
+    color                  16254296       16253736       -560
+    returns                       0              0         +0
+    tree_id                 2209528         834000   -1375528
+    seed_id                 1579736         982896    -596840
+    HeightAboveGround      11552876       11672044    +119168
+    Planarity              18356380       18337956     -18424
+    Verticality            17723148       17519228    -203920
+
+    attributes, net:                              -5,847,696
+    ordering columns (level u8 + morton u64):    +22,781,764   4.05 B/point
+    net effect of the ordering:                  +16,934,068   3.01 B/point
+
+    That closes against the observed arm4a - arm3 difference of 16,934,036 bytes to
+    within 32 bytes, so the accounting is complete.
+
+MY HYPOTHESIS WAS WRONG, AND THE DATASET FINDING WAS RIGHT
+
+    Run 6 guessed the cost was the ordering scrambling temporally-clustered
+    attributes, gps_time above all. That is FALSE. gps_time costs 0 bytes in either
+    order — this tile is a laspy-derived product and the column is constant, as are
+    point_source_id, user_data, scan_angle and returns.
+
+    The opposite is true: the ordering IMPROVES nearly every real column.
+    docs/findings/dataset-block003.md predicted exactly this for the segmentation
+    labels — "tree_id and seed_id are segmentation labels over spatially compact
+    regions, so Morton ordering makes them heavily run-length compressible" — and
+    they fall 62% and 38% respectively. Position falls 15%, which is the tighter
+    frame-of-reference base that Morton-local chunks give.
+
+    Only HeightAboveGround gets worse, by 119 KB out of 11.5 MB. Noise, not a story.
+
+THE COST IS THE MORTON COLUMN ITSELF
+
+    4.05 B/point for level + morton, against 3.01 B/point of net loss. The ordering
+    would pay for itself if the key were cheaper.
+
+    Concrete and cheap: MATCHED_BITS is 12/12/12 = 36 bits, which needs a u64. A
+    30-bit key (10/10/10) fits a u32 and halves the raw width, and run 5 measured
+    10/10/10 and 12/12/12 as indistinguishable on selectivity. Worth ~2 B/point,
+    which would turn the net +3.01 into roughly +1.
+
+    This also puts a measured price on [[RFC-0001:C-COLUMNS]] 2, which requires the
+    Morton column to be stored rather than derived on the grounds that a derived
+    value carries no zone statistics and therefore prunes nothing. The obligation
+    stands, but it now costs a known 4.05 B/point rather than an assumed little.
+
+
+Run 8 — 2026-08-05 — narrow key; full table with COPC present
+--------------------------------------------------------------
+
+Key narrowed to 10/10/10 = 30 bits so the Morton column fits u32 instead of u64.
+
+    ordering columns   4.05 -> 3.53 B/point
+    net effect         3.01 -> 2.67 B/point
+    arm 4a total     119.23 -> 117.32 MB      (-1.9 MB)
+
+    LESS THAN PREDICTED. Run 7 estimated ~2 B/point from halving the raw width; the
+    actual saving is 0.52 B/point, because the u64 column was already compressing
+    well and halving the raw width does not halve the compressed size.
+
+    There is also a small offsetting loss: the coarser 30-bit key gives slightly less
+    spatial locality, so attribute savings fell from -5.85 MB to -5.16 MB and some
+    columns moved into the "worse" column (+306 KB against +119 KB before). The net
+    win is real but modest.
+
+FULL TABLE, COPC PRESENT (its build succeeded this run)
+
+    arm                     bytes      B/pt   lod_refine   full_scan
+    0-laz              83,176,275     14.78    1,285,640   5,627,177
+    1-copc             85,371,004     15.17       30,328   5,627,177
+    2-parquet          98,849,910     17.57    1,285,640   5,627,177
+    3-vortex          102,295,872     18.18    1,285,640   5,627,177
+    3s-vortex-1chunk  102,295,872     18.18    1,285,640   5,627,177
+    4a-ordering-only  117,320,284     20.85       32,822   5,627,177
+
+    full_scan agrees across all six. Selectivity parity holds: 32,822 against COPC's
+    30,328 is 1.08x.
+
+WHERE THIS LEAVES THE CLAIM
+
+    VOPC matches COPC's hierarchical selectivity using an unmodified columnar writer,
+    which is [[RFC-0001]]'s central assertion and is now demonstrated.
+
+    It does so at 20.85 B/point against COPC's 15.17 — 37% more storage. On size
+    alone COPC wins clearly, and so does plain LAZ.
+
+    The remaining case for VOPC is therefore NOT storage. It is that the file stays
+    an ordinary columnar artifact: every attribute is independently projectable, an
+    unmodified query engine can read it, and the analytical queries the tile is for
+    (a tree_id histogram touching 4 bytes per point) do not require decoding whole
+    point records. NONE OF THAT IS MEASURED YET, because it needs bytes-read
+    instrumentation and timings, neither of which exists.
+
+    Until then the honest summary is: selectivity parity achieved, storage lost,
+    the deciding measurement not yet taken.
+
+BYTES-READ INSTRUMENTATION — DESIGNED, NOT BUILT
+
+    Not delivered this session. The intended shape, recorded so it is not
+    re-derived:
+
+    A static per-query figure — the on-disk size of the columns a query must touch —
+    is both tractable and the right quantity for a fidelity-matched comparison.
+    Per-column sizes are already measurable by the technique in run 7 (write one
+    column against a constant background), and Parquet exposes them directly through
+    its column index. Summing the projected columns per QueryCase gives a
+    format-neutral "bytes this question costs" that does not depend on runtime IO
+    behaviour or cache state.
+
+    A true runtime measurement would need a counting segment source in Vortex and a
+    counting reader in Parquet, and would mostly re-measure the same quantity with
+    more noise.
+
+
+Run 9 — 2026-08-05 — per-field instrumentation; the Morton column is the whole loss
+-----------------------------------------------------------------------------------
+
+Built on `Footer::compressed_field_sizes`, which attributes every segment to the
+deepest field path referencing it — the writer's own accounting, not an estimate,
+and far cheaper than run 7's write-each-column-alone technique.
+
+PER-FIELD, COMPRESSED BYTES
+
+    field                 3-vortex      4a-vopc   4a-no-morton
+    morton                       0     19874708           2788
+    position              22027296     19520432       19520432
+    tree_id                2208164       815004         815004
+    seed_id                1578380       995404         995404
+    classification         1290972       830316         830316
+    Verticality           17721804      17518580       17518580
+    HeightAboveGround     11551436     11857228       11857228
+    Planarity             18355036     18340500       18340500
+    color                 32517664     32519472       32519472
+    intensity             11262768     11262768       11262768
+    level                        0         2820           2820
+
+    totals              102,295,872  117,320,284     97,448,268
+
+THE HEADLINE REVERSES
+
+    arm                        bytes    B/pt
+    0-laz                 83,176,275   14.78
+    1-copc                85,371,004   15.17
+    4a-no-morton          97,448,268   17.32   <- ordering, no Morton column
+    2-parquet             98,849,910   17.57
+    3-vortex             102,295,872   18.18   <- same data, no ordering
+    4a-ordering-only     117,320,284   20.85
+
+    WITHOUT THE MORTON COLUMN THE ORDERING PAYS FOR ITSELF. VOPC becomes 4.85 MB
+    SMALLER than the same data unordered, and smaller than Parquet. Runs 6 to 8
+    reported the ordering as a storage loss; it is not. The Morton column is.
+
+WHY THE MORTON COLUMN IS SO EXPENSIVE
+
+    3.53 B/point for a u32 that is monotonically increasing within each level — 13%
+    compression on data that should delta-encode to about 1 byte. For contrast the
+    `level` column, also sorted, costs 2,820 bytes in total.
+
+    Chunk size is not the lever: 512, 2048, 8192 and 32768 rows all produced exactly
+    19,874,708 bytes, because the writer repartitions the stream itself regardless of
+    input chunking (run 3, and docs/findings/vortex-layout-0.83-audit.md).
+
+    So the default compressor is not exploiting monotonicity on this column. That is
+    an upstream-relevant observation and a candidate for docs/upstream/, though it
+    needs confirming against the encoding set before it is claimed as a defect.
+
+AND NO QUERY READS IT
+
+    The predicates use `level` and position. Nothing in the query set touches
+    `morton`; its only consumers are the ordering checks in
+    [[RFC-0001:C-VERIFY]] 2.
+
+    So the file spends 17% of itself on a column that exists to be verified. That is
+    a real question for [[RFC-0001:C-COLUMNS]] 5, which mandates storing it on the
+    reasoning that a derived value carries no zone statistics and prunes nothing —
+    sound in principle, and now measurably expensive in a case where nothing prunes
+    on it. Whether ordering can instead be verified from the position column's
+    per-zone bounding boxes is worth settling before finalisation.
+
+    `4a-no-morton` is NOT a conforming file. It exists to price the obligation.
+
+BYTES A QUERY MUST READ
+
+    Exact for full-column scans, an upper bound where pruning applies (it counts the
+    whole column where a real read would skip falsified zones).
+
+    case                      3-vortex      4a-vopc   ratio
+    tree_id_histogram          2208164       815004   2.71x less
+    classification_ground      1290972       830316   1.55x less
+    verticality               17721804     17518580   1.01x less
+    window_lod (bound)        22027296     19523252   1.13x less
+
+    The ordering reduces bytes read for analytical queries as well as storage,
+    because the columns it improves are the ones those queries touch. The
+    segmentation-label histogram — the query the dataset was chosen for — reads 2.7x
+    less than the same data unordered.
+
+    CAVEAT: the pruned cases cannot yet be compared against COPC. COPC reads whole
+    octree nodes for a level-bounded window, roughly 30,328 rows at 15.17 B/point,
+    which is far below VOPC's whole-column upper bound. A like-for-like comparison
+    needs zone-level accounting, not column-level.
+
+
+Run 10 — 2026-08-05 — enabling delta encoding
+----------------------------------------------
+
+The Morton column's poor compression is NOT a defect. `DeltaScheme` exists in
+vortex-btrblocks but is excluded from the default scheme set behind the
+`unstable_encodings` feature, with the source comment "Prefer all other schemes
+above delta, for now (since its slower to decompress)". Morton therefore falls back
+to FoR plus bit-packing, which stores an offset from a per-block base — about 21
+bits for an 8192-row block spanning ~2M keys, which is exactly the 3.53 B/point
+observed.
+
+Enabling the feature:
+
+                         before        after      delta
+    morton             19874708     16715068   -3159640   3.53 -> 2.97 B/pt
+    position (4a)      19520432     18532880    -987552
+    4a total          117320284    113746388   -3573896
+    3-vortex total    102295872    101835680    -460192
+    4a-no-morton       97448268     97034012    -414256
+
+    A 3% saving on arm 4a, and it costs decompression speed — which is not measured
+    here, and which is presumably why upstream keeps it off by default. It is also
+    an explicitly unstable feature, so files written with it carry a forward-
+    compatibility risk that a benchmark can accept and a format specification
+    should not.
+
+STILL FAR FROM THE THEORETICAL FLOOR
+
+    2.97 B/point for a monotonic u32 remains poor against the ~1 B/point a naive
+    delta estimate suggests. The likely reason is that Morton deltas are not
+    uniform: they are small within a cell and very large when the curve crosses a
+    high-order boundary, so the distribution is long-tailed and needs patches. The
+    remaining gap may simply be the column's real entropy rather than a missed
+    encoding, and proving that either way needs a distribution measurement this
+    session did not make.
+
+CUMULATIVE EFFECT OF THE THREE COMPRESSION CHANGES
+
+    arm 4a, 36-bit key, no delta      119,229,908   21.19 B/pt   (run 6)
+    narrow 30-bit key                 117,320,284   20.85        (run 8)
+    delta encoding enabled            113,746,388   20.21        (run 10)
+    Morton column omitted              97,034,012   17.24        (non-conforming)
+
+STANDINGS
+
+    arm                     bytes    B/pt
+    0-laz              83,176,275   14.78
+    1-copc             85,371,004   15.17
+    4a-no-morton       97,034,012   17.24   <- ordering pays for itself
+    2-parquet          98,849,910   17.57
+    3-vortex          101,835,680   18.10   <- same data, unordered
+    4a-ordering-only  113,746,388   20.21
+
+    The ordering is a storage WIN of 4.8 MB against unordered Vortex once the Morton
+    column is set aside, and a loss of 11.9 MB with it. That column is 15% of the
+    conforming file and no query in the set reads it.
+
+
+Run 11 — 2026-08-05 — what dropping the Morton column actually costs
+---------------------------------------------------------------------
+
+    configuration              key column         total     B/pt
+    4a-ordering-only (full)     16,715,068   113,746,388    20.21
+    4a-cell-L8                   9,123,836   106,155,156    18.86
+    4a-cell-L6                   1,782,924    98,814,236    17.56
+    4a-no-morton                     2,788    97,034,012    17.24
+
+    A level-6 cell id costs 0.32 B/point against the full key's 2.97 — 9.4x cheaper —
+    and still leaves the file smaller than Parquet (17.57) and than the same data
+    unordered (18.10). It compresses because sorted rows put a cell's points
+    consecutively, so the column is a short run per cell, exactly as `level` is.
+
+WHAT IS LOST AT EACH POINT ON THAT SCALE
+
+    Six things depend on the Morton column. Five have substitutes:
+
+    1. C-VERIFY 2 ordering checks. Replaceable: take each zone's position bounding
+       box, find the smallest cell containing it, and check those codes are
+       non-decreasing. Computable from the GeometryAabb statistic vortex-geo already
+       contributes. Weaker in one respect — it cannot separate two orderings that
+       produce the same sequence of bounding boxes.
+    2. Client-side cell addressing. Replaceable, a cell IS a box. Wrinkle: cell
+       membership is defined by INTEGER comparison in C-KEY 1 while a bbox query is
+       FLOAT comparison, so the two can disagree for a point exactly on a boundary.
+    3. C-ALIGN. Needs cell identity; same bbox substitute, same boundary wrinkle.
+       A truncated cell id removes the wrinkle entirely for levels at or above the
+       stored precision.
+    4. Morton-range pushdown. Lost, and barely missed: an arbitrary window decomposes
+       into many Morton ranges, so position-bbox pruning is at least as good. Only
+       cell-aligned access prefers the key.
+    5. Re-sorting after a copy. Trivial to recompute.
+
+    6. VERIFYING THE DECLARED CURVE — GENUINELY LOST. C-COLUMNS 5's check is the only
+       thing tying the declared axis ranges and bit allocation to the data. Without a
+       stored key at full precision, a writer may declare any curve parameters and
+       nothing in the file can contradict them. A truncated cell id restores this only
+       down to its own precision: an L6 column verifies the top 18 bits of the
+       declaration and says nothing about the rest.
+
+    The level-of-detail story is untouched throughout. `level` does that work and
+    costs 2,820 bytes.
+
+READING
+
+    The full key buys full-precision declaration verification for 2.97 B/point.
+    A level-6 cell id buys cell identity and partial verification for 0.32 B/point.
+    Dropping it entirely saves a further 0.32 and forfeits both.
+
+    The middle is the interesting point, and it is not currently expressible:
+    C-COLUMNS 5 requires the stored value to BE the key, so a truncated cell id is
+    non-conforming. If R15 is taken up, a declared key precision is the shape worth
+    considering — the file states how many bits of cell identity it carries, and a
+    reader verifies exactly that much.
+
+
+Run 12 — 2026-08-06 — Morton relaxed to optional; the ordering now pays
+------------------------------------------------------------------------
+
+[[RFC-0001:C-COLUMNS]] 5 amended: the Morton column is OPTIONAL with a declared
+precision, and omitting it is now the conforming default. Evidence in
+docs/findings/spatial-key-storage-survey.md.
+
+    arm                     bytes    B/pt   lod_refine
+    0-laz              83,176,275   14.78    1,285,640
+    4a-ordering-only   97,029,964   17.24       32,822   <- conforming default
+    2-parquet          98,849,910   17.57    1,285,640
+    3-vortex          101,835,680   18.10    1,285,640
+    (4a full key)     113,746,388   20.21       32,822
+
+    VOPC IS NOW SMALLER THAN BOTH COLUMNAR BASELINES while returning 39x fewer rows
+    for a level-of-detail refinement. Against the same data unordered it is 4.8 MB
+    smaller; against Parquet, 1.8 MB smaller. Runs 6 to 10 reported the ordering as a
+    storage loss. It was never the ordering — it was the mandate to store the key.
+
+    COPC did not build this run (its nondeterministic point loss again), so no
+    hierarchical comparison is included here; run 8 has it at 85,371,004 bytes and
+    30,328 rows.
+
+WHY THE SURVEY SETTLED IT
+
+    No level-of-detail format stores a per-point spatial key. COPC keys NODES —
+    `Entry { key: VoxelKey { level, x, y, z }, offset, byte_size, point_count }` — and
+    amortises that over every point inside. EPT, Potree and 3D Tiles all do the
+    equivalent. Requiring a value on every row was this specification doing something
+    no comparable format does.
+
+    The unit an ordered Vortex file addresses is the zone, and a zone already carries
+    a bounding box because vortex-geo registers GeometryAabb as a zone statistic. The
+    node key the design needs therefore already exists, for free, whether or not a
+    Morton column does.
+
+WHAT THE RELAXATION KEPT
+
+    Not a deletion. `key_precision` is declared, so a writer chooses how much cell
+    identity the file carries and a reader verifies exactly that much:
+
+        full key          2.97-4.35 B/pt   full declared-curve verification
+        18-bit cell id         0.27 B/pt   cell identity, partial verification
+        none                   0.00 B/pt   neither
+
+    C-VERIFY 2's ordering check was restated over the position column's per-zone
+    bounding boxes so it holds with no Morton column at all — weaker, since two
+    orderings yielding the same bbox sequence are indistinguishable to it, but always
+    available. Where a Morton column is present the stronger checks apply as well.
+
+    C-ALIGN still requires one, at a precision at least the alignment level's prefix
+    length, because cell-aligned partitioning genuinely needs cell identity.
+
+
+Run 13 — 2026-08-06 — timings for every arm, with hierarchical loading
+-----------------------------------------------------------------------
+
+Warm cache, median of 3, 5,627,177 points. COPC's build hit its nondeterministic
+point loss again and refused, so it is absent; run 8 has it at 85,371,004 bytes and
+30,328 refinement rows.
+
+ENCODE
+
+    0-laz               0.39 ms   identity
+    3s-vortex-1chunk    2.94 s
+    3-vortex            3.06 s
+    2-parquet           3.59 s
+    4a-ordering-only    5.81 s    <- +2.75 s over arm 3
+
+    That 2.75 s is level assignment plus the sort — the ingest cost ADR-0003 accepts
+    without quantifying. Now quantified: about 90% overhead on write, for this tile.
+
+QUERY TIME, AND SPEED-UP AGAINST LAZ
+
+    case                    0-laz    2-parquet     3-vortex   4a-vopc
+    full_scan               2.463s   247ms  10x    61ms  41x   56ms  44x
+    window_lod              2.465s    28ms  88x    93ms  26x    47ms  53x
+    height_band_z           2.474s    15ms 170x    82ms  30x    75ms  33x
+    height_above_ground     2.472s    12ms 202x    53ms  47x    50ms  49x
+    classification_ground   2.471s    10ms 259x    53ms  46x    48ms  51x
+    verticality             2.460s    21ms 120x    56ms  44x    50ms  49x
+    tree_id_histogram       2.526s    49ms  52x    85ms  30x    88ms  29x
+    lod_refine              2.471s    28ms  87x    98ms  25x   179ms  14x
+
+READING, INCLUDING THE PARTS THAT DO NOT FLATTER US
+
+    1. COLUMNAR CRUSHES LAZ, 10x to 259x. That is the largest effect in the whole
+       benchmark and it belongs to columnar storage generally, not to anything this
+       project invented. Arm 2 is what earns the right to say so.
+
+    2. PARQUET BEATS BOTH VORTEX ARMS ON EVERY PUSHDOWN CASE, and the margin is
+       widest exactly where per-axis projection matters: height_band_z is 15 ms
+       against 75 ms, a 5x gap, because Parquet reads `position.z` alone while the
+       Vortex arms read all three axes. That is the extension-column shredding cost
+       from docs/upstream/extension-struct-shredding.md, measured end to end for the
+       first time. It is the strongest evidence yet for sending that patch.
+
+    3. VOPC BEATS PLAIN VORTEX ON window_lod, 47 ms against 93 ms — 2x. The level
+       filter pushes into the zone maps and whole zones are skipped. This is the
+       ordering doing exactly what it was designed to do, and it is the one place the
+       hierarchy shows up in wall-clock.
+
+    4. VOPC IS FASTEST ON full_scan (56 ms), slightly ahead of unordered Vortex,
+       which is consistent with the ordering improving column compression.
+
+    5. VOPC'S lod_refine IS SLOWEST, AND THE COMPARISON IS NOT FAIR AS MEASURED.
+       VOPC performs FOUR separate pruned reads, one per refinement step, because
+       that is what a progressive viewer does. The flat arms perform ONE read and
+       multiply the count by four, because they have no coarse level to read. So VOPC
+       is charged four scans against their one while returning 39x fewer rows.
+       Whether four pruned reads beat one full read is a real question; this
+       measurement does not answer it, and the harness should charge the flat arms
+       four reads before the number is quoted.
+
+    So: the ordering works and is measurable, the storage is now favourable, and the
+    two Vortex arms are held back on pushdown by a host limitation with a known fix
+    rather than by anything in the design.
+
+ROWS RETURNED — correctness unchanged
+
+    Every arm agrees on full_scan, height_band_z, height_above_ground,
+    classification_ground, verticality and tree_id_histogram. Only the hierarchical
+    cases differ, and they differ because a prefix is a different answer:
+
+        window_lod    flat 321,410     VOPC  28,215
+        lod_refine    flat 1,285,640   VOPC  32,822
+
+
+Run 14 — 2026-08-06 — every arm including COPC, plus the duplication cheat
+---------------------------------------------------------------------------
+
+COPC built on retry (its point loss is nondeterministic; build_copc now attempts
+three times and verifies each). Timings are warm-cache, median of 3. Absolute times
+in this run are 3-4x faster than run 13 on identical code — cache state moves them —
+so compare RATIOS WITHIN a run, never absolute times across runs.
+
+SIZE
+
+    0-laz         83,176,275   14.78     encode 0.26 ms
+    1-copc        85,375,124   15.17     encode 16.68 s
+    4a-vopc       97,029,964   17.24     encode  5.49 s
+    2-parquet     98,849,910   17.57     encode  3.54 s
+    3-vortex     101,835,680   18.10     encode  2.85 s
+    4a-dup-axes  115,147,976   20.46     encode  5.55 s
+
+QUERY TIME AND SPEED-UP AGAINST LAZ
+
+    case                   0-laz    1-copc     2-parquet   4a-vopc    4a-dup
+    full_scan              2.459s   2.894s 0.8x   242ms 10x    18ms 138x    19ms 131x
+    window_lod             2.469s     83ms  30x    28ms  88x    15ms 161x    29ms  86x
+    height_band_z          2.468s   2.903s 0.9x    14ms 171x    28ms  89x    21ms 119x
+    classification_ground  2.469s   2.904s 0.9x     9ms 276x    17ms 142x    16ms 153x
+    tree_id_histogram      2.460s   2.893s 0.9x    47ms  52x    53ms  46x    54ms  46x
+    lod_refine             2.460s    138ms  18x    28ms  89x    56ms  44x    59ms  42x
+
+THE TWO RESULTS THAT MATTER
+
+    1. COPC IS SLOWER THAN PLAIN LAZ ON EVERY NON-HIERARCHICAL QUERY — 0.8x to 0.9x.
+       It is LAZ underneath with an octree on top, so an attribute query still decodes
+       every field of every record and additionally pays for the hierarchy. Its ~2.9 s
+       is flat across height_band_z, classification, verticality and the tree_id
+       histogram, exactly as arm 0's is. The cloud-optimised format is not a columnar
+       format and does not behave like one.
+
+    2. VOPC BEATS COPC ON BOTH HIERARCHICAL CASES, which is the comparison this whole
+       project exists to make:
+
+           window_lod    COPC  83 ms   VOPC 15 ms    5.4x faster
+           lod_refine    COPC 138 ms   VOPC 56 ms    2.5x faster
+
+       And VOPC's window_lod at 161x LAZ is the fastest single number in the
+       benchmark. It is answering the same question COPC answers — a level-bounded
+       spatial prefix, 28,215 rows against COPC's 28,997 — using an unmodified
+       columnar writer and an ordinary SQL-shaped predicate.
+
+       Caveat retained from run 13: lod_refine still charges VOPC and COPC four pruned
+       reads against the flat arms' one, so the flat arms' figure there is optimistic.
+       It does not affect the VOPC-versus-COPC comparison, which charges both equally.
+
+THE DUPLICATION CHEAT — NOT WORTH IT
+
+    Storing x, y and z as flat columns beside the geometry column costs 18.1 MB
+    (+18.7%) and buys:
+
+        height_band_z   28 ms -> 21 ms   1.34x   single-axis read, as intended
+        window_lod      15 ms -> 29 ms   0.53x   WORSE
+
+    The regression is an artefact of the implementation — the duplicated path reads
+    `ax` and `ay` as two separate scans where the geometry path reads one column — but
+    even the best case is a 1.34x gain on one query for a fifth of the file. Against
+    that, the upstream shredding patch would deliver the same per-axis projection with
+    no duplication at all, and Parquet's 14 ms on the same query shows what is
+    available once a column can be projected per axis.
+
+    Verdict: do not duplicate. The measurement is a bound on what the patch is worth,
+    which is what it was for.
+
+
+Run 15 — 2026-08-06 — extension shredding patched locally; a harness defect found
+---------------------------------------------------------------------------------
+
+Two changes, one of which invalidates earlier absolute timings.
+
+(A) THE SHREDDING PATCH IS REAL CODE NOW, not a bare-struct stand-in
+
+    `vendor/vortex-layout` holds a patched copy of vortex-layout 0.83.0, wired in with
+    `[patch.crates-io]`. `TableStrategy` now descends through an extension whose storage
+    is a struct; `StructStrategy`/`StructLayout` carry the extension dtype while
+    decomposing its storage; and `StructReader` partitions against the storage dtype,
+    rewrites `ext_storage($)` to `$` at the root scope, and re-tags results so the column
+    reads back as `vortex.geo.point`. All 193 of upstream's own vortex-layout tests pass
+    unchanged. `VORTEX_SHRED_EXTENSIONS=0` restores the 0.83.0 writer, so both layouts are
+    measured from ONE build in ONE cache state.
+
+    The extension tag is KEPT. Dropping it would give the same layout tree and forfeit
+    GeometryAabb — a trade `[[RFC-0001:C-COLUMNS]]` 3 already rejected.
+
+    SIZE (bytes; deterministic, directly comparable)
+
+        arm                 shred=0       shred=1        delta
+        3-vortex        101,835,680   102,440,152    +604,472   +0.59%
+        4a-vopc          97,029,964    96,609,068    -420,896   -0.43%
+        4a-dup-axes     115,147,976   114,727,080    -420,896   -0.37%
+        4a-full-key     113,746,388   113,325,492    -420,896   -0.37%
+
+        The position column itself, arm 4a:  18,532,880 -> 18,110,784  (-2.3%)
+            of which  x 7,396,008   y 7,500,576   z 3,214,200
+
+    So shredding is roughly size-NEUTRAL. It helps when rows are spatially ordered (each
+    axis becomes locally smooth and compresses on its own terms) and hurts slightly when
+    they are not (three sets of zone statistics instead of one). Compression was never the
+    argument for the patch and the measurement does not supply one.
+
+    BYTES A SINGLE-AXIS QUERY MUST READ — this is the argument
+
+        height_band_z    shred=0       shred=1     ratio
+        4a-vopc       18,532,880     3,214,200     5.77x
+        3-vortex      21,867,680     5,541,192     3.95x
+
+        Better than the naive 3x because z carries far less entropy than x or y on this
+        tile: 10.5 m of relief against ~32 m of horizontal extent, and the ordering makes
+        z locally smooth. The patch delivers exactly what docs/upstream said it would.
+
+    WALL CLOCK, same build, same session, median of 3, warm cache
+
+        height_band_z    shred=0    shred=1
+        4a-vopc          19.55 ms   17.97 ms   1.09x
+        3-vortex         58.50 ms   62.07 ms   0.94x
+
+        A 5.77x cut in bytes buys 1.09x in time. The query is decode-bound on the axis it
+        actually wants — 5.6 M f64 to decode and compare either way — and on a warm page
+        cache the bytes it skips were nearly free. The patch's value is therefore an
+        OBJECT-STORE value, where 5.77x fewer bytes is 5.77x fewer bytes over the wire,
+        not a local-NVMe-warm-cache value. Report it that way upstream.
+
+(B) THE HARNESS WAS READING EVERY FILE IN FULL BEFORE EVERY QUERY
+
+    `VortexArm::scan_filtered` did `std::fs::read(path)` and then `open_buffer`, so every
+    projection first paid `read(2)` over the whole artifact — the exact cost projection
+    pushdown exists to avoid. Switched to `open_options().open_path()`.
+
+    Effect on arm 4a, same build, shredding on:
+
+        case              buffer-slurp   open_path
+        full_scan             47.5 ms     14.1 ms
+        window_lod            45.0 ms      4.8 ms
+        height_band_z         59.8 ms     18.0 ms
+        lod_refine           179.6 ms     10.6 ms
+
+    CONSEQUENCE: the absolute Vortex-arm timings in runs 13 and 14 were inflated by a
+    whole-file read. Ratios BETWEEN Vortex arms in those runs survive, since all of them
+    paid it; ratios against LAZ, COPC and Parquet in those runs do not. Run 15's table
+    below supersedes them.
+
+    FULL TABLE, shredding on, median of 3, warm cache
+
+        arm                     encode          bytes    B/pt
+        0-laz                 372.12us     83,176,275   14.78
+        1-copc                 12.36 s      85,374,155   15.17
+        2-parquet               5.41 s      98,849,910   17.57
+        3-vortex                4.54 s     102,440,152   18.20
+        4a-vopc                 8.60 s      96,609,068   17.17
+        4a-dup-axes             8.82 s     114,727,080   20.39
+
+        case                   0-laz     1-copc     2-parquet    3-vortex    4a-vopc
+        full_scan             3.719s   4.324s 0.9x   349ms 11x    21ms 180x   17ms 213x
+        window_lod            3.622s    120ms  30x    40ms  91x    69ms  52x  4.3ms 837x
+        height_band_z         3.627s   4.241s 0.9x    19ms 187x    58ms  63x   17ms 215x
+        height_above_ground   3.640s   4.273s 0.9x    17ms 219x   6.4ms 566x  6.4ms 572x
+        classification_ground 3.629s   4.261s 0.9x    13ms 289x   7.9ms 457x  5.9ms 616x
+        verticality           3.626s   3.034s 1.2x    20ms 179x   9.8ms 371x  9.2ms 392x
+        tree_id_histogram     3.616s   4.254s 0.8x    74ms  49x    57ms  63x   64ms  56x
+        lod_refine            3.617s    198ms  18x    40ms  91x    72ms  50x   10ms 361x
+
+    The two run-14 results hold and get larger:
+
+        window_lod    COPC 120 ms   VOPC  4.3 ms    27.7x faster   (was 5.4x)
+        lod_refine    COPC 198 ms   VOPC 10.0 ms    19.8x faster   (was 2.5x)
+
+    COPC remains slower than plain LAZ on every non-hierarchical query, 0.8-0.9x, except
+    verticality where it edges ahead at 1.2x.
+
+    Caveat retained: lod_refine still charges VOPC and COPC four pruned reads against the
+    flat arms' one. It does not affect the VOPC-versus-COPC comparison.
+
+STILL OPEN
+
+    GeometryAabb. The zoned layer sits BELOW the shred in the strategy chain, so after the
+    patch each axis carries its own per-zone min/max and the geometry column carries no
+    aabb. Per-axis min/max bounds the same box and ordinary range pruning reads it, but
+    `GeoIntersectsPrune`/`GeoDistancePrune` look for the aabb and will not fire. Preserving
+    it means wrapping the struct strategy in a ZonedStrategy at the extension level — the
+    shape `with_list_layout_factory` already uses for lists — which needs a matching change
+    in vortex-file. Not measured yet; the window_lod numbers above prune on `level`, not on
+    geometry, so nothing in this run depends on it.
+
+
+Run 16 — 2026-08-06 — the aabb is kept: zoning above the shred
+---------------------------------------------------------------
+
+Run 15 left one question open: shredding the geometry column dropped GeometryAabb,
+because the zoned layer sat BELOW the shred and therefore saw three f64 columns rather
+than one geometry column. Fixed, and it costs almost nothing.
+
+THE CHANGE
+
+    `vendor/vortex-layout` gains `TableStrategy::with_ext_layout_factory`, the exact
+    counterpart of the existing `with_list_layout_factory`: a hook that wraps the
+    StructStrategy built for an extension-over-struct column. `vendor/vortex-file` (now
+    also vendored) wires it in `WriteStrategyBuilder::build` as
+    Repartition -> Zoned -> StructStrategy, mirroring the list case line for line.
+
+    The resulting layout, verified in `tests/vopc.rs`:
+
+        position: vortex.zoned, dtype: vortex.geo.point({x=f64, y=f64, z=f64})
+        |-- data: vortex.struct, dtype: vortex.geo.point({x=f64, y=f64, z=f64})
+        |   |-- x: vortex.zoned, dtype: f64   -> zones {max, min, nan_count, null_count, sum}
+        |   |-- y: vortex.zoned, dtype: f64   -> zones {max, min, nan_count, null_count, sum}
+        |   `-- z: vortex.zoned, dtype: f64   -> zones {max, min, nan_count, null_count, sum}
+        `-- zones: {vortex.geo.aabb()=vortex.geo.box({xmin,ymin,xmax,ymax}), null_count}
+
+    Both statistics are present: the geometry aabb on the column, per-axis min/max on
+    each child. 687 zones either way. All 193 upstream vortex-layout tests still pass.
+
+WHAT KEEPING THE AABB COSTS
+
+    arm 4a, file bytes:   96,609,068 (run 15, aabb lost)
+                          96,615,412 (run 16, aabb kept)      +6,344 bytes  +0.007%
+
+    Against upstream 0.83.0's unshredded 97,029,964 the shredded-with-aabb file is still
+    414,552 bytes SMALLER (-0.43%). The aabb is 6.3 kB on a 96 MB file. There is no
+    trade-off here to reason about.
+
+    Single-axis read is unaffected: height_band_z still touches 3,214,200 bytes against
+    18,532,880 unshredded, 5.77x.
+
+TIMINGS, shred=1 vs shred=0, one build, one session, median of 3, warm cache
+
+    case                    4a shred=1   4a shred=0     3-vortex s=1   s=0
+    full_scan                 10.23 ms     10.64 ms        10.30 ms   11.81 ms
+    window_lod                 3.29 ms      2.81 ms        55.27 ms   51.55 ms
+    height_band_z             13.44 ms     14.27 ms        43.26 ms   38.94 ms
+    lod_refine                 9.54 ms      6.93 ms        50.03 ms   51.20 ms
+
+    Within noise on this machine, in both directions, which is the run-15 conclusion
+    unchanged: the patch's value is bytes over a network, not milliseconds off a warm
+    page cache. window_lod and lod_refine drifting the wrong way by 0.5-2.6 ms is the
+    extra zoned level's bookkeeping; it is smaller than the run-to-run spread already
+    documented above, and no reading of it survives a second session.
+
+FULL TABLE, shredding on with the aabb, median of 3, warm cache
+
+    arm               encode          bytes    B/pt
+    0-laz            276.4us     83,176,275   14.78
+    1-copc            16.64s     85,375,045   15.17
+    2-parquet          3.56s     98,849,910   17.57
+    3-vortex           2.90s    102,446,424   18.21
+    4a-vopc            5.65s     96,615,412   17.17
+    4a-dup-axes        5.80s    114,733,424   20.39
+
+    case                   0-laz     1-copc      2-parquet    3-vortex     4a-vopc
+    full_scan             2.458s   2.932s 0.8x    245ms  10x   10ms 239x   10ms 240x
+    window_lod            2.463s     83ms  30x     28ms  89x   55ms  45x  3.3ms 750x
+    height_band_z         2.439s   2.930s 0.8x     14ms 173x   43ms  56x   13ms 182x
+    height_above_ground   2.469s   2.944s 0.8x     12ms 205x  5.5ms 445x  5.4ms 462x
+    classification_ground 2.469s   2.913s 0.8x    9.2ms 268x  6.2ms 396x  4.3ms 572x
+    verticality           2.466s   2.933s 0.8x     20ms 126x  7.5ms 327x  7.0ms 353x
+    tree_id_histogram     2.454s   2.921s 0.8x     47ms  52x   37ms  66x   43ms  57x
+    lod_refine            2.458s    137ms  18x     28ms  88x   50ms  49x  9.5ms 258x
+
+    VOPC against COPC on the two hierarchical cases:
+        window_lod    COPC  83.0 ms   VOPC 3.3 ms    25.2x faster
+        lod_refine    COPC 137.4 ms   VOPC 9.5 ms    14.4x faster
+
+CONSEQUENCE FOR THE UPSTREAM PROPOSAL
+
+    The statistics question that docs/upstream/extension-struct-shredding.md called
+    "the one most likely to decide the shape of the patch" is answered: the aabb attaches
+    at the extension level, above the shred, and costs 0.007% of the file. Nothing argues
+    for shipping this as an opt-in rather than a default.
+
+
+Run 17 — 2026-08-06 — pushdown measured at the IO boundary, not inferred
+------------------------------------------------------------------------
+
+Runs 15 and 16 priced queries from the footer: the on-disk size of the columns a query
+names. That is an upper bound and it ASSUMES pushdown works. New tool `bin/bytes_read`
+settles it — a `VortexReadAt` that tallies every byte the scan asks for, so projection and
+filter pushdown are counted rather than assumed. Cache-independent, unlike wall clock.
+
+    file 96,615,412 bytes shredded / 97,029,964 unshredded; 5,627,177 points.
+    Row counts are identical in every row of both tables: the two layouts agree.
+
+    case                          shred=1                    shred=0
+                                  bytes     reads    %       bytes     reads    %
+    whole file                 96,546,467    392   99.9%  96,988,179    378  100.0%
+    position (all 3 axes)      18,150,491    130   18.8%  18,592,203    116   19.2%
+    position.z only             3,271,531     44    3.4%  18,592,203    116   19.2%
+    position.z, filter on z     3,251,191     45    3.4%  18,598,415    117   19.2%
+    position, filter on level   2,088,719     16    2.2%   1,728,647     12    1.8%
+    position, filter x and y   14,651,943    103   15.2%  18,598,415    117   19.2%
+    position, ST_Intersects    14,839,515    104   15.4%   9,656,499     58   10.0%
+    classification, x/y filter 14,513,675     86   15.0%  32,092,051    200   33.1%
+    classification, ST_Inters. 18,101,371    128   18.7%  10,483,219     64   10.8%
+    classification only            895,267     8    0.9%     895,267      8    0.9%
+
+1. PROJECTION PUSHDOWN WORKS, AND ONLY WITH THE PATCH
+
+    `position.z only` reads 3,271,531 bytes shredded against 18,592,203 unshredded —
+    5.68x, and within 2% of the static footer estimate of 3,214,200, so the estimate was
+    honest. Unshredded, that row is byte-identical to `position (all 3 axes)`: the leaf
+    has no per-axis segments to skip, exactly as docs/upstream predicted. This is the
+    patch's headline claim, now measured rather than argued.
+
+    Ordinary columnar projection is unaffected: `classification only` reads 895,267 bytes,
+    0.9% of the file, in both layouts.
+
+2. FILTER PUSHDOWN WORKS IN BOTH, AND THE LEVEL PRUNE IS THE STRONGEST ONE
+
+    `position, filter on level` returns 419,110 of 5,627,177 rows and reads 2.2% / 1.8%
+    of the file. That is the VOPC ordering doing its job — a level-bounded read touches a
+    fortieth of the file — and it is unaffected by shredding either way.
+
+3. PER-AXIS FILTERS: SHREDDING IS 2.2x BETTER
+
+    `classification, x/y filter` isolates filter cost, since the projection is 0.9%:
+
+        shredded    14,513,675   15.0%
+        unshredded  32,092,051   33.1%    <- MORE than the whole position column
+
+    Unshredded, each `get_item(ext_storage($), axis)` forces the entire column to be
+    materialised, and the expression names two axes, so it pays for the column twice.
+    Shredded, x and y are separate children and z is never touched.
+
+4. THE ONE REGRESSION: ST_Intersects READS MORE WHEN SHREDDED
+
+        classification, ST_Intersects   shredded   18,101,371   18.7%
+                                        unshredded 10,483,219   10.8%
+
+    Unshredded, the aabb prunes ~48% of the position column. Shredded, 18,101,371 is
+    essentially the whole column (18,150,491) — the aabb is STORED, verified by
+    `tests/vopc.rs`, but it is not pruning reads.
+
+    The mechanism is the `Partitioned::WholeExtension` fallback added in this run. A geo
+    kernel cannot be partitioned per axis — no axis is a geometry — so the reader
+    reconstitutes the column and evaluates against it. Before the fallback the query
+    ERRORED ("operand {x=f64, y=f64, z=f64} is not a native geometry type"), so this is a
+    bug the geo predicate exposed in the run-15/16 patch, now correct but not yet fast.
+
+    NOT DIAGNOSED. Candidates, in order of suspicion: the extension-level zone mask is at
+    8,192-row granularity while the axis children chunk at 131,072 rows, so a pruned zone
+    cannot skip a chunk; or the filter pass and the projection pass each read the column
+    once with no segment reuse between them. Either way it is a pruning-efficiency bug in
+    the fallback path, not a lost statistic.
+
+    Scope: geo-kernel predicates only. Every other case in the table is unaffected, and
+    the same spatial question asked as a per-axis range — which for a Rect against points
+    is the identical predicate — is 2.2x FASTER shredded (row 3). So there is a correct
+    and faster formulation available today; the regression is that the geo-shaped
+    formulation is not yet the fast one.
+
+STATUS OF THE UPSTREAM PATCH
+
+    Sendable for projection, which is what it was proposed for. Item 4 must be either
+    fixed or disclosed before sending, because a maintainer will ask exactly this
+    question about exactly this predicate.
+
+
+Run 18 — 2026-08-06 — both run-17 problems solved; full table for every arm
+-----------------------------------------------------------------------------
+
+PROBLEM 1 — geo kernels errored under the shred. FIXED in run 17 with
+`Partitioned::WholeExtension`: an expression that does not type-check against the storage
+struct (every geo kernel — no axis is a geometry) makes the reader reconstitute the column
+and evaluate against it. Detected with `return_dtype` up front, because `optimize` and
+`partition` both accept such an expression and it fails at execution instead.
+
+PROBLEM 2 — `ST_Intersects` read the whole column when shredded. DIAGNOSED AND FIXED.
+It was never the aabb. Blocks are sized in BYTES, so a block's ROW span scales inversely
+with element width:
+
+    unshredded position, 24 B/row, 1 MB target  ->   49,152 rows/block
+    shredded axis,        8 B/row, 1 MB target  ->  131,072 rows/block
+
+Pruning granularity is counted in rows, so shredding a column made every selective filter
+over it 2.7x coarser. The run-17 comparison was between files with different block
+geometry and attributed the difference to the layout.
+
+`RepartitionWriterOptions::block_len_maximum` (vendor/vortex-layout) caps a block's rows as
+well as its bytes, exposed as `WriteStrategyBuilder::with_data_block_row_maximum`. Default
+`None` — 0.83.0's behaviour exactly, since a global row cap would resegment every narrow
+column too. The benchmark opts in with `VOPC_BLOCK_ROWS`.
+
+BYTES READ AT THE IO BOUNDARY, matched at 49,152 rows per block
+
+    case                          shred=1      shred=0     ratio
+    whole file                 95,796,500   95,775,716     1.00
+    position (all 3 axes)      18,683,180   18,662,396     1.00
+    position.z only             3,918,972   18,662,396     4.76x   <- projection
+    position, filter on level   1,812,900    1,801,276     1.00
+    filter x/y, proj class.      8,125,740   32,139,524     3.96x   <- per-axis filter
+    filter ST_Intersects, ditto 10,101,044   10,085,396     1.00    <- REGRESSION GONE
+    classification only            871,008      860,240     1.01
+
+    `ST_Intersects` is now within 0.16%. The aabb prunes exactly as well shredded; run 17's
+    1.7x was block geometry and nothing else.
+
+    Row-capping is also a small size WIN — 4a goes 96,615,412 -> 95,908,172 (-0.7%) —
+    because narrower blocks give tighter frame-of-reference ranges. It costs segments: a
+    full scan issues 3,108 reads against 392. On local storage that is free; on object
+    storage it is 8x the requests, so the cap is a knob and not a default.
+
+FULL TABLE — every arm, row-capped, median of 3, warm cache
+
+    arm                     encode          bytes    B/pt
+    0-laz                 285.0 us     83,176,275   14.78
+    1-copc                  8.28 s     85,375,884   15.17
+    4a-vopc                 5.84 s     95,908,172   17.04
+    2-parquet               3.61 s     98,849,910   17.57
+    3-vortex                3.11 s    101,440,064   18.03
+    4a-dup-axes             5.83 s    114,488,280   20.35
+
+    case                    0-laz       1-copc      2-parquet    3-vortex     4a-vopc
+    full_scan              2.464s   2.877s 0.9x    245ms  10x   17.4ms 141x  16.0ms 154x
+    window_lod             2.466s   83.6ms  30x   28.8ms  86x   56.7ms  44x   4.5ms 548x
+    height_band_z          2.502s   2.875s 0.9x   14.3ms 175x   43.5ms  58x  13.9ms 181x
+    height_above_ground    2.469s   2.870s 0.9x   11.8ms 210x    5.4ms 460x   5.1ms 488x
+    classification_ground  2.447s   2.886s 0.8x    9.2ms 265x    3.8ms 638x   3.4ms 724x
+    verticality            2.463s   2.868s 0.9x   19.2ms 128x    7.2ms 343x   7.1ms 349x
+    tree_id_histogram      2.459s   2.880s 0.9x   47.9ms  51x   39.0ms  63x  44.2ms  56x
+    lod_refine             2.457s    135ms  18x   27.5ms  89x   51.7ms  48x  10.8ms 228x
+
+    Rows returned are identical across arms in every case except the two hierarchical
+    ones, where COPC and VOPC answer with a PREFIX (28,215 / 32,822 rows) and the flat
+    arms return the full-detail window (321,410 / 1,285,640) because it is the only answer
+    they have.
+
+THE RESULTS
+
+    1. VOPC BEATS COPC ON BOTH HIERARCHICAL CASES, by more than any previous run:
+
+           window_lod    COPC  83.6 ms   VOPC  4.5 ms    18.6x
+           lod_refine    COPC 135.4 ms   VOPC 10.8 ms    12.6x
+
+    2. COPC IS SLOWER THAN PLAIN LAZ on every non-hierarchical query, 0.8-0.9x. It is LAZ
+       with an octree on top: an attribute query decodes every field of every record and
+       pays for the hierarchy as well.
+
+    3. VOPC IS THE SMALLEST COLUMNAR ARM — 95.9 MB against Parquet's 98.8 and unordered
+       Vortex's 101.4, and 17.04 B/point against LAZ's 14.78. The ordering pays for itself:
+       the same data unordered is 5.8% larger.
+
+    4. VOPC IS FASTEST OR TIED ON SEVEN OF EIGHT CASES. It loses only tree_id_histogram
+       (44.2 ms against Parquet's 47.9 and unordered Vortex's 39.0) — a full-column distinct
+       count, where spatial ordering scatters a column that arrived clustered.
+
+    5. THE DUPLICATION CHEAT IS DEAD. 4a-dup-axes costs 18.6 MB (+19%) and is now SLOWER
+       than 4a on most cases. The shredding patch delivers per-axis projection with no
+       duplication, which is what it was proposed to do.
+
+
+Run 19 — 2026-08-06 — the three large source blocks; two copc-rs bugs on the way
+---------------------------------------------------------------------------------
+
+FIRST, A BLOCKER: copc-rs COULD NOT READ ANY OF THE THREE FILES
+
+Every query returned zero points while the file looked healthy — `num_entries()` reported
+1,318, no error anywhere. Two offset errors in `CopcReader::new`, both the same mistake:
+COPC hierarchy page offsets are ABSOLUTE FILE offsets, and copc-rs treats them as offsets
+into the buffered EVLR payload without subtracting the payload's own file offset.
+
+  1. The root page is assumed to sit at the start of the EVLR payload;
+     `copc_info.root_hier_offset` is never consulted.
+  2. Sub-pages seek in `read` (the file) using an EVLR-relative offset.
+
+Invisible on single-page hierarchies — every file copc-rs writes itself — and fatal on any
+file large enough to need a second page. Patched in `vendor/copc-rs`; block1 then resolves
+to 47,852 entries across levels 0-10 summing to exactly its header's 1,133,871,909 points.
+Written up in docs/upstream/copc-rs-hierarchy-paging.md.
+
+Second, `CopcWriter` refuses a header with no CRS VLR, so `bin/extract` now carries the
+source's projection VLRs across.
+
+Third, the known nondeterministic point loss scales with input: 2/12/13 on 17.6 M,
+111 on 42.1 M, 39/33/29 on 67.3 M. `VOPC_BENCH_COPC_ALLOW_LOSS=1` proceeds and discloses,
+because refusing means COPC is simply absent from the table. The COPC rows below are built
+on ~1 point per million fewer than the others.
+
+WHAT WAS MEASURED
+
+Not the full blocks: `Columns::from_las` materialises every column at ~55 B/point, so
+block3 alone would need ~149 GB against this machine's 30. `bin/extract` pulls a 40 m
+centred square from each — COPC decodes only the nodes a bounds selection touches — giving
+subsets 3x to 12x the previous benchmark tile. Replication on DIFFERENT DATA, not the same
+data at greater scale. Row-capped at 49,152 rows per block throughout.
+
+    tile   points        z span    source
+    b1     17,650,197    70.8 m    block1.copc.laz (1.13 G points)
+    b2     42,075,049     9.7 m    block2.copc.laz (2.26 G points)
+    b3     67,250,811    10.5 m    block3.copc.laz (2.71 G points)
+
+    None carries Extra Bytes, so height_above_ground, verticality and tree_id are absent
+    from these runs. The previous tile is derived data and carries them.
+
+SIZE — THE HEADLINE, AND IT REVERSES THE EARLIER RESULT
+
+    arm            b1 B/pt   b2 B/pt   b3 B/pt   |  old tile B/pt
+    0-laz            6.77      4.88      4.86    |     14.78
+    1-copc           7.51      5.78      5.88    |     15.17
+    2-parquet       13.52     10.61     11.10    |     17.57
+    3-vortex        23.32     23.48     24.01    |     18.03
+    4a-vopc         26.08     24.33     24.43    |     17.04
+    4a-dup-axes     40.66     37.80     38.00    |     20.35
+
+    On the old tile VOPC was 15% larger than LAZ and SMALLER than Parquet and unordered
+    Vortex. On real survey blocks it is 3.6x to 5.4x LARGER than LAZ, and larger than
+    unordered Vortex as well. Every previous size conclusion in this file was drawn from
+    one atypical tile.
+
+WHERE THE BYTES GO (b1, 17,650,197 points, per-field from the footer)
+
+    field            4a-vopc        3-vortex     ratio
+    position     257,368,676     219,636,616     1.17
+      .x          79,315,828      79,651,236
+      .y         108,261,316
+      .z          69,737,296
+    gps_time     110,540,932     109,412,460     1.01
+    color         44,189,692      39,195,992
+    intensity     35,367,060      35,379,716
+
+    Position and gps_time are 80% of the file. Position alone is 14.58 B/point for three
+    coordinates — against LAZ's 6.77 B/point for the ENTIRE RECORD.
+
+    TWO CAUSES, both worth acting on:
+
+    1. COORDINATES ARE STORED AS f64. LAS stores them as i32 at a declared scale — here
+       0.0001 with an offset near the survey centroid. Converting to f64 and asking ALP to
+       re-derive the decimal structure costs 4.5 B/point on x where the source integer is
+       4 B. `[[RFC-0001:C-COLUMNS]]` 3 adopts `vortex.geo.point`, whose storage is f64 per
+       vortex-geo. Whether that f64 is normative was raised as an open question early and
+       never answered; this is the measurement that answers it.
+
+    2. THE SOURCE IS SCAN-ORDERED AND OUR SORT DESTROYS THAT. These are mobile/terrestrial
+       scans: consecutive points lie along a scan line and are smooth in x, y, z and
+       gps_time together. Morton order jumps between cells, and position pays 17% for it
+       (219.6 MB -> 257.4 MB). On the aerial tile the same reordering SAVED 5.8%. The
+       ordering's cost is a property of the acquisition pattern, not a constant.
+
+QUERY TIME — b3, 67,250,811 points, median of 3, warm cache
+
+    case                   0-laz      1-copc      2-parquet    3-vortex    4a-vopc
+    full_scan            16.325s   20.414s 0.8x   2.823s 5.8x  414ms  40x  331ms  49x
+    window_lod           16.202s    42.2ms 384x    476ms  34x  799ms  20x   15ms 1084x
+    height_band_z        16.240s   20.413s 0.8x    170ms  96x  634ms  26x  157ms 104x
+    classification       16.172s   20.329s 0.8x     60ms 268x   21ms 788x   20ms 801x
+    lod_refine           16.164s    72.6ms 223x    475ms  34x  744ms  22x   55ms 294x
+
+    b2 (42.1 M) is the same shape: VOPC window_lod 10.0 ms (1015x), lod_refine 36.7 ms.
+
+    1. COPC IS STILL SLOWER THAN PLAIN LAZ on every non-hierarchical query, 0.8x, on all
+       three blocks. That result survives the change of data completely.
+
+    2. VOPC STILL WINS BOTH HIERARCHICAL CASES, by less than before:
+
+           b3   window_lod   COPC 42.2 ms   VOPC 15.0 ms    2.8x   (was 25x)
+           b3   lod_refine   COPC 72.6 ms   VOPC 55.0 ms    1.3x   (was 14x)
+
+       COPC does far better here than on the old tile, because these clouds are dense
+       enough for a deep octree and a level-3 prefix is then a much smaller fraction of the
+       file. The margin is real but it is single-digit, not an order of magnitude.
+       Row counts are not matched between the two — COPC returns 6,640 against VOPC's
+       9,832 on b3's window_lod — so this comparison is looser than the old tile's.
+
+    3. VOPC IS 49x LAZ ON A FULL SCAN AND 1084x ON A WINDOWED LOD READ. The columnar and
+       ordering advantages hold at 67 M points; it is only SIZE that reverses.
+
+CONSEQUENCE
+
+    The spec's next question is no longer "does the ordering pay" — it is "what is a
+    coordinate". Storing LAS's scaled integers with the transform, rather than f64
+    coordinates, is both lossless per `[[RFC-0002:C-ROUNDTRIP]]` and, on this evidence,
+    where most of the 3.6x-5.4x size gap against LAZ lives.
+
+
+Run 20 — 2026-08-06 — a coordinate is an integer; storing it as f64 costs 2.7-3x
+----------------------------------------------------------------------------------
+
+Run 19 left one question: is position 56% of a VOPC file because of the `f64` storage
+`vortex-geo` mandates, or because the `(level, morton)` sort fights the source's scan
+order? `bin/coord_cost` writes ONLY the position column, in three representations and two
+row orders, so neither can hide behind the other.
+
+LAS does not store coordinates as `f64`. It stores an `i32` per axis plus a header
+transform; the `f64` a reader returns is the product. Storing the integers is therefore not
+a lossy shortcut — `Columns::raw_axis` refuses unless every value round-trips bit-for-bit
+through the declared transform, and it did not refuse on any input below.
+
+    tile          points       transform              x offset
+    aerial      5,627,177      scale 0.01             0
+    b1         17,650,197      scale 0.0001           357987.787454567
+    b2         42,075,049      scale 0.0001           356411.1334394993
+
+RESULT — bytes for the position column alone
+
+    representation      file order   B/pt   (level,morton)   B/pt    ratio vs geo<f64>
+
+    aerial tile
+      geo.point<f64>     21,923,064   3.90      18,587,920   3.30    1.00 / 1.00
+      struct<f64>        21,916,996   3.89      18,581,780   3.30    1.00 / 1.00
+      struct<i32>        20,534,852   3.65      17,583,260   3.12    1.07 / 1.06
+
+    b1
+      geo.point<f64>    219,691,216  12.45     257,422,592  14.58    1.00 / 1.00
+      struct<f64>       219,631,668  12.44     257,368,436  14.58    1.00 / 1.00
+      struct<i32>        99,162,620   5.62      94,788,388   5.37    2.22 / 2.72
+
+    b2
+      geo.point<f64>    564,189,440  13.41     566,567,176  13.47    1.00 / 1.00
+      struct<f64>       564,074,164  13.41     566,483,012  13.46    1.00 / 1.00
+      struct<i32>       208,953,012   4.97     192,251,924   4.57    2.70 / 2.95
+
+FOUR THINGS THIS SETTLES
+
+1. THE EXTENSION TAG IS FREE. `geo.point<f64>` against `struct<f64>` is 59 KB on 220 MB,
+   0.03%, on every tile. Every argument in this corpus for dropping the geometry tag to
+   save space was arguing about nothing. The cost is the `f64` MANDATE, not the tag.
+
+2. INTEGER STORAGE IS WORTH 2.7x TO 3x ON REAL SURVEY DATA and 1.06x on the aerial tile.
+   The difference is the transform. The aerial tile is scale 0.01 with offset 0, so its
+   `f64` values carry two decimal places and ALP finds a clean exponent. The blocks are
+   scale 0.0001 with an offset of 357987.787454567, so a coordinate is ten significant
+   decimal digits sitting on an arbitrary base — and folding the offset into the value is
+   exactly what destroys the small-integer structure the transform exists to create.
+
+   The aerial tile is why this was not noticed for nineteen runs.
+
+3. RUN 19'S "ORDERING COSTS 17%" WAS AN ARTEFACT OF THE REPRESENTATION. With `f64`, sorting
+   b1 grows position from 219.6 MB to 257.4 MB, +17%. With `i32` it SHRINKS it, 99.2 MB to
+   94.8 MB, -4.4%; on b2, 209.0 MB to 192.3 MB, -8.0%. The `(level, morton)` order pays for
+   itself on this data after all. It could not be seen through `f64`.
+
+4. PROJECTED WHOLE-FILE EFFECT, b1: swapping position alone takes the VOPC file from
+   460,278,024 to about 297,700,000 — 26.08 B/point to 16.87, a 35% cut, without touching
+   any other column. LAZ is 6.77, so this closes rather less than half the gap; gps_time,
+   at 110.5 MB and 6.26 B/point, becomes the largest remaining item and is the same kind of
+   problem (a smooth ramp stored as absolute `f64`).
+
+THE CATCH
+
+`vortex-geo` will not accept it. `extension/coordinate.rs:138-152` requires coordinate
+storage to be a struct of NON-NULLABLE f64 and bails otherwise, so `struct<i32>` cannot be
+a `vortex.geo.point`. That constraint comes from GeoArrow, which specifies `f64`
+coordinates, so this is a divergence from the interchange format and not merely from one
+crate's validation.
+
+`[[RFC-0001:C-COLUMNS]]` 3 adopted the host geometry type deliberately, and the reasoning —
+`GeometryAabb`, the spatial prune rules, the CRS convention, GeoArrow interop — is
+unchanged and still good. What has changed is the price: 2.7x to 3x on the position column,
+which was estimated at nothing when the clause was written.
+
+That is a decision for the corpus, not for the benchmark, and it should be taken with these
+numbers in front of it. The options, in the order they cost:
+
+  a. Keep `f64`. Accept 2.7-3x on the largest column of a point-cloud file.
+  b. Store the geometry column as `vortex.geo.point<f64>` AND the integers, and drop the
+     f64 on read. Costs both.
+  c. Diverge: a `vortex.geo.point`-shaped extension over integer storage with the transform
+     in file metadata. Keeps the prune rules if the aabb aggregate is taught the transform;
+     loses zero-copy GeoArrow interop.
+  d. Take it upstream: GeoArrow and vortex-geo could permit integer coordinate storage with
+     a declared scale and offset. This is what every point-cloud format on disk already
+     does, and the argument is the measurement above.
+
+
+Run 21 — 2026-08-06 — integer coordinates land as an arm; Hilbert joins them
+------------------------------------------------------------------------------
+
+Run 20's option (c) is now `io.geovortex.point.scaled` — `Struct<x, y, z>` of non-nullable
+i32 under a private extension type carrying the per-axis (scale, offset) in its metadata,
+registered beside `vortex.geo.point` so one session reads both arms. `Columns::raw_axis`
+refuses unless every value round-trips bit-for-bit, and `tests/vopc.rs` checks the decoded
+points against the LAZ arm rather than against the writer's own arithmetic.
+
+A Hilbert arm was added at the same time, on the integer representation: comparing curves
+under f64 would measure ALP's reaction to the reordering more than the reordering. Skilling's
+transform, with the short axis MSB-aligned up to the widest before transforming. Two
+properties pinned in `morton.rs`: successive cells share a face, and the mapping is a dense
+bijection — a Hilbert key that jumps has no advantage over a Morton one.
+
+SIZE
+
+    arm                    b1 (17.65 M)          b2 (42.08 M)
+    0-laz            119,513,722   6.77     205,453,017   4.88
+    1-copc           132,547,607   7.51     243,396,863   5.78
+    2-parquet        238,682,363  13.52     446,417,491  10.61
+    3-vortex         411,670,964  23.32     987,756,036  23.48
+    4a-ordering-only 460,278,024  26.08   1,023,831,432  24.33
+    4a-int-coords    297,644,016  16.86     649,516,376  15.44
+    4a-hilbert       290,399,328  16.45                   (b1 only)
+    4a-dup-axes      717,644,804  40.66   1,590,312,804  37.80
+
+    INTEGER COORDINATES: -35.3% on b1, -36.6% on b2. Exactly run 20's projection (16.87
+    predicted, 16.86 measured), which is the check that the projection was arithmetic and
+    not hope. VOPC goes from 3.85x LAZ to 2.49x on b1, and from 4.99x to 3.16x on b2.
+
+    HILBERT: -2.4% against Z-order on the same representation, 297.6 MB -> 290.4 MB.
+    Real, reproducible, and an order of magnitude smaller than the representation change.
+
+QUERY TIME — b1, median of 3, warm cache
+
+    case                   0-laz     1-copc     2-parquet   4a-f64     4a-int     4a-hilbert
+    full_scan             4.791s   5.928s 0.8x  797ms  6x  71.6ms 67x 51.9ms 92x  52.8ms 91x
+    window_lod            4.757s   52.4ms  91x  160ms 30x  4.77ms 997x 4.34ms 1095x 4.41ms 1078x
+    height_band_z         4.755s   5.912s 0.8x   43ms 110x 55.6ms 86x 93.8ms 51x  93.8ms 51x
+    classification        4.741s   5.917s 0.8x   16ms 299x 5.86ms 810x 5.80ms 818x 5.79ms 819x
+    lod_refine            4.756s   96.6ms  49x  161ms 30x 16.8ms 283x 16.5ms 287x 16.4ms 290x
+
+    Row counts identical across every arm on every case, so the integer representation is
+    answering the same questions with the same answers.
+
+    Integer coordinates are FASTER on full_scan (71.6 -> 51.9 ms, 1.38x): a third fewer
+    coordinate bytes to fetch and decode.
+
+    They are SLOWER on height_band_z (55.6 -> 93.8 ms). That is our decode loop, not the
+    format: `decode_axis` walks the axis in scalar Rust applying `raw * scale + offset`,
+    where the f64 path compares the stored values directly. A `cast` pushed into the scan
+    would do this in the engine; the arm does it by hand because the extension type is ours
+    and nothing knows how to decode it. Worth fixing before quoting this number as a
+    property of integer storage.
+
+HILBERT: THE PREDICTION WAS HALF RIGHT
+
+    Expected: better on every axis except encode. Measured:
+
+      size          -2.4%     better, as predicted
+      encode        14.82s vs 15.32s   NOT slower — inside the noise, and if anything
+                                       faster; Skilling's transform is a handful of XORs
+                                       per point against a sort that dominates
+      window_lod    4.41 vs 4.34 ms    parity
+      lod_refine    16.38 vs 16.55 ms  parity
+      full_scan     52.8 vs 51.9 ms    parity
+
+    So Hilbert is a small, free size win and a wash on time. The reason the query cases do
+    not move is that they prune on `level`, not on geometry — and level assignment is
+    identical under both curves, because both are hierarchical in the same way. The locality
+    Hilbert buys shows up in the ONE place that reads coordinates in key order: the
+    compressed size of the position column.
+
+    The encode cost that was expected to be the trade never appears, because the sort
+    dominates and both curves feed the same sort.
+
+WHERE THIS LEAVES THE GAP TO LAZ
+
+    b1: LAZ 6.77 B/point, VOPC now 16.45. Position is no longer the largest item — gps_time
+    is, at 110.5 MB and 6.26 B/point on a file that is now 290 MB. It is the same problem
+    in a different column: a smooth monotone ramp stored as absolute f64 where LAZ stores
+    it as a delta. That is the next thing to measure.
+
+
+Run 22 — 2026-08-06 — Hilbert against Z-order at every representation
+-----------------------------------------------------------------------
+
+`bin/coord_cost` now varies the curve as well as the representation, position column only.
+The question was whether ALP does better on Hilbert-ordered f64. It does — but only where
+ALP is working at all, which turns out to be the whole story.
+
+    tile / representation      file order   B/pt      morton   B/pt     hilbert   B/pt   H vs M
+
+    aerial, 5.63 M pts   (scale 0.01, offset 0)
+      geo.point<f64>       21,923,064   3.90    18,587,920   3.30    15,072,336   2.68   -18.9%
+      struct<f64>          21,916,996   3.89    18,581,780   3.30    15,066,220   2.68   -18.9%
+      struct<i32>          20,534,852   3.65    17,583,260   3.12    13,608,324   2.42   -22.6%
+
+    b1, 17.65 M pts      (scale 0.0001, offset 357987.787454567)
+      geo.point<f64>      219,691,216  12.45   257,422,592  14.58   257,894,064  14.61    +0.2%
+      struct<f64>         219,631,668  12.44   257,368,436  14.58   257,830,180  14.61    +0.2%
+      struct<i32>          99,162,620   5.62    94,788,388   5.37    87,473,764   4.96    -7.7%
+
+    b2, 42.08 M pts      (scale 0.0001, offset 356411.1334394993)
+      geo.point<f64>      564,189,440  13.41   566,567,176  13.47   565,124,248  13.43    -0.3%
+      struct<f64>         564,074,164  13.41   566,483,012  13.46   565,041,140  13.43    -0.3%
+      struct<i32>         208,953,012   4.97   192,251,924   4.57   181,803,500   4.32    -5.4%
+
+THE RESULT
+
+    HILBERT HELPS ONLY WHERE THE ENCODING CAN EXPLOIT LOCALITY.
+
+    On integers it always helps: -22.6%, -7.7%, -5.4%. Delta-plus-bitpack turns a shorter
+    jump directly into fewer bits, so tighter locality is money every time.
+
+    On f64 it helps enormously on the aerial tile (-18.9%) and NOT AT ALL on the two real
+    blocks (+0.2%, -0.3%). That is the same split run 20 found, and the same cause: the
+    aerial tile is scale 0.01 on a zero offset, so ALP finds a clean exponent and is
+    delta-coding a small mantissa — where better locality is worth a great deal. The blocks
+    fold an offset of 357987.787454567 into every value, ALP cannot recover the decimal
+    structure, and it is storing something close to raw doubles. Reordering rows does not
+    help a column that is not being delta-coded in the first place.
+
+    So the hypothesis was right about the mechanism and the two effects are not independent:
+    Hilbert's value is CONDITIONAL on the representation being one the compressor can
+    exploit. Fixing the representation is what unlocks the curve.
+
+TWO SMALLER THINGS WORTH KEEPING
+
+    1. On the aerial tile, `geo.point<f64>` + Hilbert (2.68 B/pt) BEATS `struct<i32>` +
+       Z-order (3.12). Whichever of the two changes you make first, make the other second:
+       together they are 3.30 -> 2.42, a 1.36x cut, and neither alone gets there.
+
+    2. Z-order is WORSE THAN FILE ORDER for f64 on both blocks (12.45 -> 14.58 on b1). That
+       was run 19's "ordering costs 17%", and run 20 showed it reverses under integers.
+       Hilbert does not rescue it: +0.2%. The ordering is not the problem; the
+       representation is, and it has to be fixed before any ordering result on this data
+       means anything.
+
+WHOLE-FILE CHECK
+
+    Run 21's whole-file Hilbert result on b1 was -2.4% (297,644,016 -> 290,399,328). The
+    position column alone moves 94,788,388 -> 87,473,764, a saving of 7,314,624, which is
+    2.5% of the file. The two measurements agree, so the whole-file number was the position
+    column and nothing else.
+
+
+Run 23 — 2026-08-06 — can f64 be rescued? Partly, and not by shifting it
+--------------------------------------------------------------------------
+
+Two more representations in `bin/coord_cost`, both still `vortex.geo.point`:
+
+  `geo<f64> centred`   the header offset subtracted by hand, so a UTM easting becomes a few
+                       hundred metres instead of seven digits. Verified per value: refuses
+                       unless adding the offset back is bit-exact. (It always is — Sterbenz.)
+  `geo<f64> raw-ints`  the LAS integers themselves, held in an f64 container. Not a usable
+                       column — it holds counts where a consumer expects metres — but the
+                       control that separates the CONTAINER from the CONTENT.
+
+    b1, Morton order          B/pt      vs geo<f64>
+      geo.point<f64>         14.58        1.00
+      geo<f64> centred       15.41        0.95     WORSE
+      geo<f64> raw-ints       6.78        2.15
+      struct<i32>             5.37        2.72
+
+    b2, Morton order          B/pt      vs geo<f64>
+      geo.point<f64>         13.47        1.00
+      geo<f64> centred       13.79        0.98     WORSE
+      geo<f64> raw-ints       6.03        2.23
+      struct<i32>             4.57        2.95
+
+1. SUBTRACTING THE OFFSET MAKES IT WORSE, AND THE REASON IS THE WHOLE ANSWER
+
+   The reader computes `x = fl(raw * scale + offset)`. That addition ROUNDS. At an offset of
+   357987.787454567 an ulp is about 5.8e-11, so the stored `x` is not `raw * 0.0001` plus a
+   clean base — it is that value perturbed in its last bits.
+
+   Subtracting the offset back out is exact (Sterbenz), but exactness recovers the
+   perturbation, not the original: the centred value is a few hundred metres carrying
+   rounding noise down to 1e-11. Small magnitude, dirty mantissa — the worst case for ALP,
+   which now needs full precision AND finds no usable exponent. Hence 15.41 against 14.58.
+
+   THE f64 COLUMN CARRIES MORE ENTROPY THAN THE SOURCE DID. The reconstruction injected it.
+   No transform of the reconstructed values can remove it, because the information to
+   distinguish noise from signal is gone once the multiply-add has rounded. Only inverting
+   the reconstruction — which is `Columns::raw_axis`, and which is why that function has to
+   verify rather than assume — recovers the original integers.
+
+2. BUT THE CONTAINER IS NOT THE PROBLEM
+
+   `raw-ints` keeps `f64` and recovers 2.15x of the 2.72x. So the dtype is worth only
+   1.26x; the other 2.15x is entirely about whether the VALUES have integer structure.
+
+   That reframes the upstream ask. It is not "GeoArrow should accept an integer coordinate
+   dtype" — that is the smaller half. It is:
+
+     ALP SHOULD SEARCH FOR AN AFFINE STRUCTURE `v = a*k + b`, NOT ONLY A DECIMAL EXPONENT.
+
+   ALP already looks for `(e, f)` such that `round(v * 10^e) * 10^-f` round-trips. Adding a
+   frame-of-reference base `b` to that search would let it recognise `raw * 0.0001 +
+   357987.787454567` for what it is and store `raw`. A `vortex.geo.point` holding UTM
+   coordinates would then cost 6.78 B/point instead of 14.58, losslessly, with no change to
+   the dtype and nothing for a caller to opt into.
+
+   This is not a point-cloud nicety. Any f64 column produced as `integer * scale + offset` —
+   quantised sensor readings, fixed-point currency, instrument counts — has exactly this
+   shape, and today every one of them pays for the rounding noise of its own reconstruction.
+
+3. HILBERT STILL HELPS WHEREVER INTEGER STRUCTURE SURVIVES
+
+   raw-ints: -4.4% on b1, -5.1% on b2. struct<i32>: -7.7%, -5.4%. Reconstructed f64:
+   +0.2%, -0.3%. Same rule as run 22 — the curve pays only where the encoding is
+   delta-coding something.
+
+BEST AVAILABLE COMBINATION, b1 position column
+
+    geo.point<f64>, file order          12.45 B/pt
+    geo.point<f64>, Z-order             14.58
+    struct<i32>, Hilbert                 4.96      2.51x better than the status quo
+
+
+Run 24 — 2026-08-06 — what an affine ALP would be worth: all of it
+--------------------------------------------------------------------
+
+ALP's encoded buffer is `ALPInt` — i64 for f64 input — handed to the same FastLanes
+frame-of-reference bit-packer every integer column uses. An ALP that recovered
+`v = k * scale + offset` would write exactly that buffer plus a base in its per-array
+metadata. So writing the LAS integers as i64 through the ordinary path measures the patch's
+output without writing the patch. Its only unmodelled cost is a handful of metadata bytes
+per array.
+
+    b1, position column        morton   B/pt      hilbert   B/pt
+      geo.point<f64>      257,422,592  14.58  257,894,064  14.61
+      geo<f64> centred    271,994,024  15.41  268,359,856  15.20
+      geo<f64> raw-ints   119,594,592   6.78  114,294,352   6.48
+      affine-ALP proxy     94,893,996   5.38   87,459,476   4.96
+      struct<i32>          94,788,388   5.37   87,473,764   4.96
+
+    b2, position column
+      geo.point<f64>      566,567,176  13.47  565,124,248  13.43
+      geo<f64> raw-ints   253,688,368   6.03  240,781,528   5.72
+      affine-ALP proxy    192,945,468   4.59  182,016,564   4.33
+      struct<i32>         192,251,924   4.57  181,803,500   4.32
+
+THE RESULT: AN AFFINE ALP RECOVERS EVERYTHING, AND THE DTYPE CHANGE BECOMES UNNECESSARY
+
+    The proxy is within 0.3% of `struct<i32>` on both blocks — 5.38 against 5.37, 4.59
+    against 4.57. The i64 container costs nothing once bit-packed, because FOR plus
+    bit-packing stores the WIDTH OF THE RANGE, not the width of the declared type.
+
+    So the whole 2.72x (b1) and 2.95x (b2) is available WITHOUT changing the coordinate
+    dtype, without diverging from GeoArrow, and without anything for a caller to opt into.
+    `geo.point<f64>` would simply compress properly.
+
+    That inverts run 20's conclusion. The options it listed were ordered by cost with
+    "diverge privately" third and "take it upstream" fourth; the measurement says the
+    upstream fix is not merely better, it is strictly dominant — it delivers the same bytes
+    AND keeps interop. `io.geovortex.point.scaled` remains worth having as the arm that
+    proves the number and as a fallback while upstream does not exist, but it should not be
+    the specification's answer.
+
+WHAT A REAL PATCH COSTS, HAVING READ THE CRATE
+
+    Not attempted here; scoped rather than started, because a half-finished encoding is
+    worse than none. vortex-alp 0.83.0 is 5,923 lines. An affine mode touches:
+
+      alp/mod.rs           `Exponents { e, f }` gains a base; `find_best_exponents` must
+                           search for it, and the search is the hard part — see below
+      alp/plugin.rs        array construction and the compression rule
+      alp/decompress.rs    `k * scale + base` instead of `k * 10^f / 10^e`
+      alp/compute/*        slice, take, filter, cast all reconstruct values
+      serialization        a changed metadata shape is a format change
+
+    The search is the interesting problem and the reason this is not mechanical. Given a
+    sample, find `(a, b)` such that `fl(round((v - b) / a) * a + b) == v` for every value.
+    Note the round trip must reproduce the ORIGINAL multiply-add, not undo it — run 23
+    showed that undoing it is impossible, because the addition's rounding is not invertible.
+    A workable heuristic: take `b` from the sample minimum, take `a` from the greatest
+    common divisor of the differences (which for quantised data is the quantum), then verify
+    on the sample and fall back to today's behaviour if verification fails. ALP already has
+    exactly this shape — propose, verify, patch the exceptions — so the machinery to reject
+    a bad guess is in place.
+
+    Cheap, and worth doing first: ALP could try `b = sample_min` with its EXISTING exponent
+    search. That alone would catch every column whose values are a fixed-point ramp on an
+    arbitrary base, which is what this whole thread has been about.
+
+
+Run 25 — 2026-08-06 — the "cheapest first step" is wrong; tested before proposing
+-----------------------------------------------------------------------------------
+
+Run 24 suggested ALP could get most of the win cheaply: keep the existing exponent search,
+just move the base to the sample minimum. Tested rather than asserted, and it is wrong twice
+over.
+
+    geo<f64> min-centred    Error: row 1: 0.9950299490347504 does not survive subtracting
+                            and re-adding -1.7500700509652498
+
+The z axis spans zero, so a value and the column minimum are not within a factor of two and
+Sterbenz's lemma does not apply: the subtraction is not exact and the shift is LOSSY. It
+never reaches the size measurement.
+
+Where the subtraction IS exact — a coordinate against its own header offset, which are
+always within a factor of two — run 23 already showed the result compresses WORSE (15.41
+against 14.58), because exactness recovers the reconstruction's rounding noise rather than
+the original value.
+
+So pre-shifting the floats fails in both regimes:
+
+    base far from the values   subtraction exact, result dirty, compresses worse
+    base near zero-crossing    subtraction not exact, lossy, refused
+
+CONSEQUENCE FOR THE PATCH
+
+    An affine ALP cannot be built as a preprocessing step in float space. It must be
+    encoder-side, over integers, verifying by REPRODUCING the original arithmetic:
+
+        k_i = round((v_i - b) / a)          as an integer
+        accept iff  fl(k_i * a + b) == v_i  for every value
+
+    The verification computes the same multiply-add the producer did, so it succeeds exactly
+    when the values really were `integer * a + b` — which is the property being detected. No
+    float-space rearrangement can substitute, because the rounding in that multiply-add is
+    not invertible.
+
+    ALP's existing propose-verify-patch structure is the right shape for this; what it lacks
+    is a base in `Exponents` and a search that proposes one. The target is run 24's proxy:
+    5.38 B/point on b1 against 14.58 today, at parity with `struct<i32>`.
+
+
+Run 26 — 2026-08-07 — affine ALP, implemented and measured
+------------------------------------------------------------
+
+NOTE ON DATA. `/tank` was unmounted between run 25 and this one, taking the source blocks
+and every extracted tile with it. The columns below are generated, not read. That is not a
+weakening: a LAS reader computes exactly `fl(fl(raw * scale) + offset)`, so reproducing that
+formula reproduces the floating-point structure this patch exists to exploit — which is the
+only property of the real data the encoding can see. The RATIOS are the finding; the
+absolute bits/value depend on the generated walk and should not be quoted as real-data
+figures. Re-run `bin/alp_affine` and `bin/coord_cost` against the tiles when /tank returns.
+
+THE PATCH
+
+    `vendor/vortex-alp`. `Exponents` gains two fields:
+
+      base       the affine offset. Zero reproduces upstream 0.83.0 exactly.
+      corr_bits  how many low bits of the encoded integer carry an ulp correction.
+
+    Model: `v = fl(fl(k * 10^(f-e)) + base)`, corrected by a few ulps. The correction rides
+    in the low bits of the encoded integer rather than in a sibling column, which is what
+    keeps the change inside the encoding and out of the array layout: no new child, no new
+    serialized slot, nothing for the compute kernels to thread through.
+
+    Metadata gains two prost fields that are zero — and therefore absent from the wire — for
+    every model upstream could produce, so old files read unchanged with no version check.
+
+    `find_best_affine` offers affine candidates to the same size estimator the plain search
+    uses, and they win only by being smaller.
+
+WHY THE CORRECTION IS NECESSARY, AND WHY IT IS ONLY A BIT OR TWO
+
+    Run 25 established that the producer's offset cannot be recovered: the addition in
+    `fl(raw * scale + offset)` rounds, and rounding is not invertible. So the encoder takes
+    its base from the data — the sample minimum — which is an offset the producer's rounding
+    already perturbed. The encoder's own addition then rounds a second time.
+
+    `bin/affine_probe` measured what that costs. Round-trip rate against a data-derived base:
+
+        smallest raw in block    round-trip
+        0                          100.00%
+        1                           91.91%
+        2                           83.57%
+        7                           57.06%
+        100                         83.90%
+        10000                      100.00%
+        1000000                    100.00%
+
+    Not monotone, and that is the tell: it is 100% exactly when `fl(raw_min * scale)` happens
+    to land on the offset's binary grid — 1.0 and 100.0 do, 0.0007 does not. A lottery, and
+    unusable as a mechanism.
+
+    But the misses are not arbitrary. Their size, in ulps of the decoded value:
+
+        block                   exact     error histogram
+        raw from 7             57.19%     -1:42.8%  0:57.2%
+        raw from 100           83.94%      0:83.9%  1:16.1%
+        raw from 123457        90.90%      0:90.9%  1:9.1%
+        raw from 2186875       50.90%     -1:49.1%  0:50.9%
+
+    EVERY MISS IS EXACTLY ONE ULP, and within a block the error takes exactly two values.
+    One bit corrects it. That is the whole patch: not a better base, a cheaper remedy for
+    the base being unrecoverable.
+
+RESULT — whole columns through the real file writer, 2,000,000 values each
+
+    column                              affine ON      upstream 0.83.0     ratio
+    UTM easting, 0.1 mm                 2,011,476           11,978,276     5.95x
+    UTM northing, 0.1 mm                2,317,332           12,268,116     5.29x
+    height, 0.1 mm, offset near zero    2,365,452           12,325,332     5.21x
+    GPS time, 1 us, week-scale offset   2,211,932            3,845,820     1.74x
+    local grid, 1 cm, zero offset       4,664,788            4,664,788     1.00x
+    fixed-point price, zero offset      2,949,324            2,949,324     1.00x
+    total                              16,520,304           48,031,656     2.91x
+
+    Every column is read back through the file scan and compared bit-for-bit before its size
+    is reported; a size for a lossy encoding would be worse than no size.
+
+    1. THE TWO ZERO-OFFSET COLUMNS ARE BYTE-IDENTICAL. Not "close" — the same file. The
+       affine candidates are compared on the same estimator as the plain ones and lose when
+       they are not smaller, so a column upstream already handles well is provably
+       undisturbed. That is the property a maintainer will ask about first.
+
+    2. GPS TIME IMPROVES 1.74x. Run 21 named it the largest remaining column after
+       coordinates and the next thing to attack. It is the same problem — a monotone ramp on
+       a large base — and the same patch fixes it with nothing further to do.
+
+    3. THE COORDINATE COLUMNS IMPROVE 5.2x TO 6.0x, against the 2.7x that run 20 measured
+       for switching the dtype to i32 on real data. The two are not directly comparable —
+       different data, and these columns are a smoother walk than a real scan — but the
+       direction is unambiguous.
+
+AGAINST STORING THE INTEGERS OUTRIGHT — the comparison the upstream argument turns on
+
+    column                                     affine f64          i32     ratio
+    UTM easting, 0.1 mm                         2,011,476    1,695,260     1.19x
+    UTM northing, 0.1 mm                        2,317,332    1,695,260     1.37x
+    height, 0.1 mm, offset near zero            2,365,452    1,695,284     1.40x
+    GPS time, 1 us                              2,211,932    1,695,244     1.30x
+    local grid, 1 cm, zero offset (plain ALP)   4,664,788    1,695,244     2.75x
+
+    An affine `f64` lands within 1.19x-1.40x of storing the raw integers. The last row is the
+    control and the one that puts those figures in proportion: on a column the affine model
+    never touches, plain ALP is 2.75x larger than the same integers. So affine `f64` is
+    closer to integer storage than upstream ALP manages on a column it already handles.
+
+    RUN 20'S DTYPE PROPOSAL IS NO LONGER THE LEVER. It asked GeoArrow to accept an integer
+    coordinate dtype because `f64` cost 2.7x. With affine ALP the `f64` column is within
+    ~1.3x of the integers, keeps GeoArrow interop, keeps `GeometryAabb`, and needs nothing
+    from the schema or the caller. `io.geovortex.point.scaled` remains as the arm that
+    proved the number and as a fallback while upstream does not exist; it should not be the
+    specification's answer.
+
+WHAT IS DELIBERATELY NOT DONE
+
+    Predicate pushdown is declined for affine columns. `between` and `compare` translate
+    bounds into the encoded domain, and under this model the low bits of an encoded integer
+    are a correction rather than magnitude, so encoded order is not value order at that
+    granularity. Both kernels check `Exponents::is_affine` and return `None`, which costs
+    those columns their pushdown and runs the filter on decoded values instead. Recovering
+    it is possible — the correction is monotone within a value — but a filter that is
+    quietly off by one row is a worse thing to ship than a filter that is merely slower.
+
+STILL OPEN
+
+    - Re-measure on the real tiles once /tank is back: `bin/alp_affine`, `bin/coord_cost`,
+      and the full `bin/timings` table with `4a-int-coords` and `4a-hilbert` present.
+    - Restore pushdown for affine columns.
+    - The search now tries 4x as many candidates (four correction widths per exponent pair).
+      It runs on a 32-value sample, so the cost is invisible next to encoding a real column,
+      but it has not been timed.
+
+
+Run 27 — 2026-08-07 — affine ALP on the real blocks; /tank remounted
+----------------------------------------------------------------------
+
+Run 26's numbers came from generated columns because /tank was unmounted. It is back, the
+tiles are re-extracted, and the patch is measured on the data it was built for.
+
+FIRST, THE CONTROL. `VORTEX_ALP_AFFINE=0` on b1 reproduces run 21 BYTE FOR BYTE:
+
+    arm                run 21 (no patch)   run 27 (patch, affine off)
+    3-vortex             411,670,964            411,670,964
+    4a-ordering-only     460,278,024            460,278,024
+    4a-int-coords        297,644,016            297,644,016
+    4a-hilbert           290,399,328            290,399,328
+
+    Not "within noise" — identical files. The switch restores upstream exactly, so every
+    comparison below is the encoding and nothing else.
+
+THE POSITION COLUMN — bin/coord_cost, position only
+
+    b1, 17,650,197 points        file order   morton    hilbert   H vs M
+      geo.point<f64>, affine off      12.45    14.58      14.61    +0.2%
+      geo.point<f64>, affine ON        6.45     6.16       5.84    -5.1%
+      struct<i32>                      5.62     5.37       4.96    -7.7%
+
+    b2, 42,075,049 points
+      geo.point<f64>, affine off      13.41    13.47      13.43    -0.3%
+      geo.point<f64>, affine ON        5.43     5.19       4.95    -4.6%
+      struct<i32>                      4.97     4.57       4.32    -5.4%
+
+    B/point. Two results:
+
+    1. AFFINE ALP IS WORTH 2.37x ON b1 AND 2.59x ON b2 (Morton order: 14.58 -> 6.16,
+       13.47 -> 5.19). The f64 geometry column is now within 1.15x of storing raw integers,
+       against 2.7x-2.95x before.
+
+    2. HILBERT NOW HELPS f64, AND DID NOT BEFORE. -5.1% and -4.6%, against +0.2% and -0.3%
+       under upstream ALP. Run 22 predicted exactly this and could not demonstrate it: the
+       curve pays only where the encoding is delta-coding something, and affine ALP is what
+       restores something to delta-code. The two patches compound.
+
+WHOLE FILES — every arm, b1, row-capped at 49,152
+
+    arm                affine off        B/pt    affine ON       B/pt    ratio
+    0-laz             119,513,722        6.77   119,513,722      6.77    --
+    1-copc            132,547,634        7.51   132,533,165      7.51    --
+    2-parquet         238,682,363       13.52   238,682,363     13.52    1.00
+    3-vortex          411,670,964       23.32   255,332,404     14.47    1.61
+    4a-ordering-only  460,278,024       26.08   266,252,048     15.08    1.73
+    4a-int-coords     297,644,016       16.86   252,357,320     14.30    1.18
+    4a-hilbert        290,399,328       16.45   244,019,584     13.83    1.19
+    4a-dup-axes       717,644,804       40.66   374,900,940     21.24    1.91
+
+    Parquet is unaffected, as it must be — it has its own encodings and never sees ALP.
+
+    THE NUMBER THAT DECIDES THE SPEC QUESTION:
+
+        4a-ordering-only   plain `vortex.geo.point<f64>`   15.08 B/pt
+        4a-int-coords      `io.geovortex.point.scaled`     14.30 B/pt
+                                                            1.05x
+
+    Diverging from GeoArrow to store integer coordinates is now worth FIVE PER CENT. Before
+    affine ALP it was worth 1.55x (26.08 against 16.86). `[[RFC-0001:C-COLUMNS]]` 3 adopted
+    the host geometry type believing it was free; it is close enough to free again, and the
+    clause needs no change after all — provided the ALP patch lands.
+
+WHOLE FILES — b2, 42,075,049 points, affine ALP on
+
+    arm                     bytes      B/pt
+    0-laz             205,453,017      4.88
+    1-copc            243,377,203      5.78
+    2-parquet         446,417,491     10.61
+    3-vortex          525,811,660     12.50
+    4a-ordering-only  557,553,392     13.25
+    4a-int-coords     531,379,720     12.63
+    4a-hilbert        519,728,176     12.35
+    4a-dup-axes       775,913,540     18.44
+
+    Against run 19's 24.33 B/pt for 4a on this tile, the session's work has taken VOPC from
+    24.33 to 12.35 B/point — 1.97x — while LAZ is unchanged at 4.88. The gap to LAZ is now
+    2.5x, against 5.0x when run 19 first measured these blocks.
+
+    b2 `window_lod`: COPC 43.9 ms, VOPC 9.4 ms — 4.7x. `lod_refine`: COPC 74.5 ms,
+    VOPC 34.8 ms — 2.1x. Both hold.
+
+TIMINGS IN THIS RUN ARE CONTAMINATED
+
+    Several of these runs overlapped with other jobs on the machine, so the wall-clock
+    columns above are not comparable with run 21's and should not be quoted. Sizes are
+    deterministic and unaffected. Re-run the timings on an idle machine before using them.
+
+WHAT THE WHOLE SESSION MOVED, b1 position column, Morton order
+
+    upstream vortex 0.83.0, geo.point<f64>            14.58 B/pt
+    + extension-struct shredding                      (no change to size; enables per-axis)
+    + affine ALP                                       6.16
+    + Hilbert instead of Z-order                       5.84       2.50x
+
+
+Run 28 — 2026-08-07 — every measurement redone on an idle machine, with statistics
+------------------------------------------------------------------------------------
+
+The wall-clock numbers in runs 26 and 27 were taken while other jobs were running and were
+flagged as uncomparable. Redone here on an idle machine through Criterion, which reports a
+confidence interval and a p-value rather than a median, and compares two runs against a
+saved baseline.
+
+Both bench files were rewritten first, because they had rotted:
+
+  benches/queries.rs      timed `arm.query()` — which answers the WHOLE case set in one pass
+                          — once per case, so six cases reported the same total under six
+                          names. Now uses `query_case`, and covers the arms added since.
+  benches/decode_cost.rs  measured LAZ only, and built its artifact inside the counted
+                          region. Now covers five arms across three cases, with every build
+                          in an uncounted `setup`.
+
+  The agreement gate found a real problem immediately: COPC's build is 22 points short of
+  the reference on b1. That is the known copc-rs defect, so the gate now exempts `1-copc`
+  *by name* when `VOPC_BENCH_COPC_ALLOW_LOSS` is set and prints the shortfall each run,
+  rather than lowering the bar for every arm.
+
+METHOD
+
+    VORTEX_ALP_AFFINE=0 cargo bench --bench queries -- --save-baseline upstream '/warm'
+                        cargo bench --bench queries -- --baseline upstream  '/warm'
+
+    b1, 17,650,197 points, row-capped at 49,152. Ten samples per point. The environment
+    variable is read once per process, so an A/B is two runs and a saved baseline.
+
+WALL CLOCK, UPSTREAM ALP — median with 95% interval
+
+    case            0-laz      1-copc    2-parquet   3-vortex  4a-order  4a-int  4a-hilb
+    full_scan       4.704 s    5.874 s     813 ms     62.3 ms   69.3 ms  52.7 ms  53.2 ms
+    window_lod      4.703 s   51.50 ms     166 ms      182 ms   4.56 ms  4.31 ms  4.37 ms
+    height_band_z   4.708 s    5.887 s    43.6 ms      156 ms   71.1 ms  93.1 ms  95.0 ms
+    lod_refine      4.875 s   96.41 ms     168 ms      196 ms   16.7 ms  16.3 ms  16.2 ms
+
+    Intervals were within ±1% of the median on every arm except `lod_refine/0-laz`
+    (4.71-5.15 s), so the separations below are far outside noise.
+
+AFFINE ALP AGAINST THAT BASELINE — Criterion's own verdicts
+
+    full_scan            change        p        verdict
+      0-laz              +0.07%     0.32     no change          (never sees ALP)
+      1-copc             +0.14%     0.32     no change          (never sees ALP)
+      2-parquet          -0.89%     0.00     --                 (never sees ALP)
+      3-vortex          -28.14%     0.00     IMPROVED
+      4a-ordering-only  -31.78%     0.00     IMPROVED
+      4a-int-coords     -13.18%     0.00     IMPROVED
+      4a-hilbert        -13.15%     0.00     IMPROVED
+      4a-dup-axes       -35.76%     0.00     IMPROVED
+
+    window_lod
+      3-vortex          +17.81%     0.00     REGRESSED
+      4a-ordering-only   +6.43%     0.00     REGRESSED
+      4a-int-coords      -0.09%     0.48     no change
+      4a-hilbert         +0.16%     0.38     no change
+
+    height_band_z
+      3-vortex          +21.53%     0.00     REGRESSED
+      4a-ordering-only  +17.05%     0.00     REGRESSED
+      4a-int-coords      -8.95%     0.00     IMPROVED
+      4a-hilbert         -8.13%     0.00     IMPROVED
+
+    lod_refine
+      3-vortex           +9.62%     0.00     REGRESSED
+      4a-ordering-only   +0.11%     0.66     no change
+      4a-int-coords      -1.46%     0.00     improved
+      4a-hilbert         -2.97%     0.03     IMPROVED
+
+    THE THREE ARMS THAT NEVER SEE ALP DO NOT MOVE. LAZ and COPC come back at p = 0.32 —
+    Criterion cannot distinguish them from the baseline — and Parquet moves 0.9%, which is
+    machine drift over a forty-minute run. That is the control, and it holds.
+
+    FULL SCANS GET 13-36% FASTER. Nothing about decoding got cheaper; there is simply less
+    file. This is the size win showing up as time.
+
+    PUSHDOWN CASES ON f64 COLUMNS GET 6-22% SLOWER, AND THE CAUSE IS KNOWN. Run 26 recorded
+    that `between` and `compare` decline to push predicates into an affine column, because
+    an encoded integer's low bits are a correction rather than magnitude. The filter then
+    runs on decoded values. That decision was made deliberately and its cost was unmeasured;
+    it is now measured, and it is the single strongest argument for finishing the job.
+
+    THE ARMS WITH INTEGER COORDINATES DO NOT PAY IT. `4a-int-coords` and `4a-hilbert` store
+    position as `i32`, which is not an ALP column at all, so only their attribute columns go
+    affine — and those are projected, not filtered. They improve on every case or hold.
+
+WHAT THIS CHANGES IN THE RECOMMENDATION
+
+    Affine ALP is unambiguously right for size (run 27: 2.37x-2.59x on the position column)
+    and for scan-shaped work. For filter-shaped work on an affine `f64` column it currently
+    costs 6-22%, entirely because pushdown is switched off rather than made correct.
+
+    So the order of work is now clear: restore pushdown for affine columns BEFORE proposing
+    this as a default. Until then the honest framing upstream is "large size win, measurable
+    pushdown regression, here is the fix we have not written yet" — which is a much better
+    thing to send than a size number alone.
+
+
+Run 29 — 2026-08-07 — instruction counts, and a defect they exposed
+---------------------------------------------------------------------
+
+gungraun/callgrind, `benches/decode_cost.rs`, aerial tile (5,627,177 points). Instruction
+counts under emulation: no IO, no cache state, deterministic to the instruction.
+
+    benchmark                      instructions
+    full_scan     0-laz          33,734,321,306
+    window_lod    0-laz          33,734,331,786
+    height_band_z 0-laz          33,734,329,026
+    full_scan     2-parquet       5,145,028,679
+    height_band_z 2-parquet         291,820,679
+    height_band_z 4a-vopc            133,698,757   (summed across threads)
+    height_band_z 4a-int-coords      113,979,576   (summed across threads)
+
+1. LAZ EXECUTES THE SAME WORK WHATEVER YOU ASK IT FOR
+
+    full_scan     33,734,321,306
+    height_band_z 33,734,329,026     +7,720 instructions
+    window_lod    33,734,331,786    +10,480 instructions
+
+    Seven thousand instructions of difference in thirty-three BILLION — one part in four
+    million. A record-oriented format cannot do less work for a narrower question, and this
+    is that statement with the cache, the page cache and the ARC entirely removed. Every
+    wall-clock figure in this file that shows LAZ flat across query shapes was measuring
+    this; now it is proved rather than inferred.
+
+    Parquet, on the same two cases, goes 5,145,028,679 -> 291,820,679: 17.6x less work for
+    the narrower query. That is the columnar property, in instructions.
+
+2. AND A DEFECT: `full_scan` IS NOT THE SAME QUESTION FOR EVERY ARM
+
+    The Vortex-family arms answer `QueryCase::FullScan` with
+
+        arms/vopc.rs:326    arm3::VortexArm::scan(artifact, None)?.len()
+        arms/vortex.rs:446  projection = None, then `projected.len()`
+
+    A Vortex scan is lazy, so `.len()` is the row count off the footer. NOTHING IS DECODED.
+    LAZ and COPC, by contrast, decode every record; Parquet reads every column and counts
+    rows per batch.
+
+    Callgrind made this impossible to miss: the Vortex arms come in around 12 million
+    instructions against LAZ's 33.7 billion, a ratio of 2,800x. No format reads the same
+    data 2,800x more cheaply. The arms are not answering the same question.
+
+    CONSEQUENCE: every `full_scan` speed-up quoted for a Vortex-family arm in runs 13-28 is
+    against a case that arm does not actually perform. Sizes are unaffected. Pushdown cases
+    are unaffected — `height_band_z`, `window_lod`, `lod_refine` and the attribute cases all
+    materialise their columns, which is why `height_band_z` costs 4a-vopc 133 M instructions
+    rather than 12 M.
+
+    The specific claims that must be withdrawn until the case is fixed:
+
+        run 27  "full_scan 4a-vopc 49x LAZ"        - not comparable
+        run 28  "full_scan -31.8% under affine"    - VALID as an A/B (both sides are the
+                                                     same lazy operation, and the file it
+                                                     opens really did get smaller), but it
+                                                     is not a decode measurement
+
+    The fix is to make `FullScan` materialise — `execute::<StructArray>` over the whole
+    projection, as `query` already does — and re-run. Not done here: changing what a case
+    means mid-session would silently invalidate the comparison against every earlier run,
+    and it deserves its own before-and-after.
+
+3. THE INTEGER-COORDINATE DECODE COSTS LESS, NOT MORE
+
+    height_band_z   4a-vopc        133,698,757
+                    4a-int-coords  113,979,576     -14.7%
+
+    Run 21 flagged `decode_axis` — the scalar loop applying `raw * scale + offset` — as the
+    reason the integer arm looked slower in wall clock, and warned against quoting that
+    timing as a property of integer storage. It was right to warn: with IO removed the
+    integer arm does 15% LESS work, because a third fewer coordinate bytes have to be
+    fetched and unpacked, and the multiply-add is cheaper than the unpacking it replaces.
+    The wall-clock gap was IO and page-cache behaviour, not arithmetic.
+
+
+Run 30 — 2026-08-07 — the complete instruction table, and two things wall clock hid
+--------------------------------------------------------------------------------------
+
+gungraun/callgrind finished. Full results, aerial tile, 5,627,177 points.
+
+    benchmark                        instructions      mem r+w    est. cycles
+    full_scan     0-laz            33,734,321,306   46,768.1 M    48,033.4 M
+    full_scan     2-parquet         5,145,028,679    7,958.0 M     8,228.1 M
+    full_scan     3-vortex             11,900,644       16.9 M        18.3 M   (lazy; see run 29)
+    full_scan     4a-vopc              12,769,860       18.2 M        19.6 M   (lazy; see run 29)
+    height_band_z 0-laz            33,734,329,026   46,768.1 M    48,033.4 M
+    height_band_z 2-parquet           291,820,679      439.5 M       450.7 M
+    height_band_z 4a-vopc             133,698,757      263.8 M       374.0 M
+    height_band_z 4a-int-coords       113,979,576      198.9 M       281.5 M
+    window_lod    0-laz            33,734,331,786   46,768.1 M    48,033.4 M
+    window_lod    4a-vopc              30,887,427       58.0 M        77.4 M
+    window_lod    4a-hilbert           19,309,930       34.5 M        46.6 M
+
+1. HILBERT DOES 37% LESS WORK THAN Z-ORDER, AND WALL CLOCK COULD NOT SEE IT
+
+    window_lod    4a-vopc      30,887,427 instructions
+                  4a-hilbert   19,309,930                 -37.5%, or 1.60x less work
+
+    Criterion, on the same two arms and the same case, reported 4.31 ms against 4.37 ms and
+    called it "no change in performance detected" at p = 0.38. Both figures are right. At
+    four milliseconds the query is dominated by opening the file and materialising the
+    layout, and the CPU work that Hilbert saves is a minority of the total — so the saving
+    is real, is large, and is invisible in wall clock on a warm local cache.
+
+    This is the number the curve comparison has been missing since run 22. Hilbert's tighter
+    locality means a level-bounded window intersects fewer zones, so fewer segments are
+    decoded. Memory traffic agrees: 34.5 M against 58.0 M, -41%. On a machine where the file
+    is not already in cache, or where the query is not four milliseconds of setup, that is
+    where the difference will show up.
+
+2. VOPC DOES LESS WORK THAN PARQUET ON THE PROJECTION CASE, AND LOSES ON WALL CLOCK ANYWAY
+
+    height_band_z  2-parquet    291,820,679 instructions   43.6 ms
+                   4a-vopc      133,698,757                83.2 ms
+
+    VOPC executes 2.18x FEWER instructions and takes 1.9x LONGER. The work is not the
+    problem; the path to it is. Whatever the Vortex file open, layout construction and
+    segment fetch cost, it is larger than the decode it saves at this file size.
+
+    That reframes an entry that has sat in this file since run 13 as "Parquet is faster on
+    height_band_z". It is — but not because it does less. Worth chasing, and cheap to chase:
+    the fixed cost should amortise on larger files, which is testable against b2 and b3.
+
+3. THE INTEGER-COORDINATE ARM CONFIRMED
+
+    height_band_z  4a-vopc        133,698,757
+                   4a-int-coords  113,979,576     -14.7% instructions, -24.6% memory traffic
+
+    As recorded in run 29. Run 21's warning against quoting `decode_axis`'s wall-clock cost
+    as a property of integer storage was correct: with IO removed the integer arm does less
+    work on both counts.
+
+WHAT THE TWO HALVES OF THE HARNESS ARE NOW EACH GOOD FOR
+
+    Criterion answers "what will a user feel", and on a warm local cache that is dominated
+    by fixed per-query cost for everything except LAZ and COPC. Callgrind answers "how much
+    work is there", which is what predicts behaviour on cold cache, on object storage, and
+    at larger scale. Runs 28 and 30 disagree twice — Hilbert, and VOPC against Parquet — and
+    in both cases the disagreement is the finding, not noise in either.
+
+
+Run 31 — 2026-08-07 — the fixed-cost hypothesis is wrong; pushdown on i32 coords
+----------------------------------------------------------------------------------
+
+1. RUN 30'S HYPOTHESIS DOES NOT SURVIVE CONTACT
+
+    Run 30 found VOPC executing 2.18x fewer instructions than Parquet on `height_band_z`
+    while taking 1.9x longer, and guessed that a fixed per-query cost would amortise on
+    larger files. Tested across three sizes, Criterion, idle machine:
+
+        tile                    points     2-parquet   4a-ordering-only   ratio
+        aerial t13_12        5,627,177     14.54 ms         8.44 ms       0.58   VOPC WINS
+        b1                  17,650,197     43.13 ms        83.52 ms       1.94
+        b2                  42,075,049    103.14 ms       191.67 ms       1.86
+
+    The ratio does not converge with size — it INVERTS between tiles. VOPC is 1.7x FASTER
+    than Parquet on the aerial tile and about 1.9x slower on both blocks, and 17.6 M to
+    42.1 M barely moves it. So the difference is not a fixed cost being amortised. It is a
+    property of the data.
+
+    What differs is the z column. The aerial tile is 0.01 m quantisation over a 1.82 m
+    range — a few hundred distinct values, which compress to almost nothing and decode
+    almost for free. b1 is 0.0001 m over 70.8 m: seven hundred thousand distinct values.
+    Parquet's z column is comparatively insensitive to that; the Vortex path is not.
+
+    RETRACTED: run 30's "the fixed cost should amortise on larger files, which is testable
+    against b2 and b3". Tested, and it does not. The Parquet-versus-VOPC ordering on this
+    case tracks the entropy of the filtered column, not the file size, and the instruction
+    count says VOPC still does less work in both regimes. What costs the time is elsewhere
+    in the read path and is not yet located.
+
+2. PUSHDOWN ON INTEGER COORDINATES — IT WORKS, BUT THE PREDICATE MUST BE TRANSLATED
+
+    `bin/bytes_read` against the integer-coordinate arm fails, and the failure is the
+    answer:
+
+        Error: Other error: Array dtype i32 does not match lower dtype f64
+
+    The position column of `4a-int-coords` is a plain `Struct<x, y, z>` of `i32` under our
+    own extension type. It is NOT an ALP column, so the affine pushdown guard never applies
+    to it and ordinary integer range pruning is fully available. What is missing is that a
+    window expressed in metres has to be translated into stored counts before it can be
+    pushed:
+
+        x >= 357884.45   must become   x_raw >= round((357884.45 - offset) / scale)
+
+    Nothing in Vortex knows the transform lives on our extension type's metadata, so the
+    caller has to do it. The arm currently does not, which is why the probe compares an i32
+    column against an f64 bound and is refused — correctly.
+
+    This is the SAME shape of fix as the affine-ALP pushdown, with one important difference:
+
+        integer coords   the translation is exact and monotone. `round` on the bound is
+                         the only care needed, and the direction of rounding depends on
+                         which side of the comparison it is — exactly what ALP's existing
+                         `encode_above` / `encode_below` already do for the plain model.
+
+        affine ALP       the ulp correction in the low bits breaks monotonicity at the last
+                         bit, so a translated bound needs one unit of slack and a recheck.
+
+    So integer-coordinate pushdown is the easier of the two and should be done first. It is
+    a change to the arm, not to any vendored crate.
+
+3. AND THE QUESTION BEHIND ALL OF THIS: DOES i32 + FRAME-OF-REFERENCE ALREADY DO THIS?
+
+    Yes — and that is the point. Frame-of-reference subtracts a per-block minimum before
+    bit-packing, which is exactly an affine base. An integer column has therefore always
+    handled the offset, which is why `struct<i32>` has beaten every `f64` representation in
+    this file since run 20, and still beats affine ALP:
+
+        b2 position column, Morton    struct<i32>              4.57 B/pt
+                                      geo.point<f64>, affine   5.19 B/pt
+
+    The affine ALP patch does not add a capability integers lack. It gives an `f64` column
+    access to the one integers already had — and it exists only because GeoArrow mandates
+    `f64` coordinate storage, so a conforming geometry column cannot be integers.
+
+    Stated plainly for the upstream proposal: affine ALP is a workaround for a dtype
+    constraint, not an advance over frame-of-reference. That is a weaker claim than the
+    5.95x headline suggests, and it is the honest one.
+
+
+Run 32 — 2026-08-07 — locating the b1 read-path cost: attempt, not result
+---------------------------------------------------------------------------
+
+The question run 31 left open: on b1, VOPC takes 1.9x longer than Parquet on
+`height_band_z` while, on the aerial tile, doing 2.18x FEWER instructions and winning on
+wall clock. Is b1's extra time more WORK, or the same work down a slower PATH?
+
+Instruction counts on b1 separate the two, and that is the measurement to make:
+
+    VOPC_BLOCK_ROWS=49152 VOPC_BENCH_TILE=/tank/temp/geovortex/b1.laz \
+      cargo bench --features callgrind --bench decode_cost -- projection
+
+ATTEMPTED AND NOT OBTAINED. The run exits 0 and produces no callgrind output, so the
+`-- projection` filter appears not to select the group. Unresolved; the filter syntax for
+gungraun's group selection needs checking against 0.19.4 (it is not necessarily Criterion's
+regex-on-benchmark-id). Running the whole file without a filter works — that is how runs 29
+and 30 were produced — and takes roughly forty minutes on the aerial tile, longer on b1.
+
+WHAT THE ANSWER WILL MEAN
+
+    If b1 VOPC instructions are also LOWER than Parquet's, the cost is in the read path:
+    file open, layout construction, segment fetch, zone-map evaluation. Candidates, in the
+    order they are worth checking:
+
+      - segment count. b1's shredded position column at 49,152-row blocks issues far more
+        reads than Parquet's row groups; run 18 measured 3,108 reads for a full scan against
+        392 at the 1 MB default. Each read is a separate future through the segment source.
+      - zone-map evaluation. Three axis children each carry 687 zones plus the geometry
+        column's own; Parquet has one set of row-group statistics.
+      - the `ext_storage` expression path, which `bytes_read` showed reaching the z child
+        correctly but which has not been profiled.
+
+    If b1 VOPC instructions are HIGHER than Parquet's, it is decode work and the entropy
+    explanation in run 31 is the whole story, with nothing further to locate.
+
+    The second is quite possible and would close the question: b1's z column carries seven
+    hundred thousand distinct values against the aerial tile's few hundred, and ALP patches
+    scale with entropy.
+
+NEXT STEP IS ONE COMMAND, not a design question. Run the projection group on b1 without a
+filter and read the two numbers.
+
+
+Run 33 — 2026-08-07 — located: it is memory locality, not work
+-----------------------------------------------------------------
+
+FIRST, A MEASUREMENT BUG THAT ALMOST PASSED
+
+    Run 32's attempt reported `height_band_parquet` on b1 at 291,820,663 instructions —
+    sixteen away from the aerial tile's 291,820,679. gungraun runs each benchmark in a
+    SANITISED ENVIRONMENT for reproducibility, so `VOPC_BENCH_TILE` never reached it and the
+    run measured the 5.6 M-point default while claiming to measure a 17.6 M-point tile. It
+    produced entirely plausible numbers for the wrong input.
+
+    Fixed with `LibraryBenchmarkConfig::pass_through_envs([...])` in `benches/decode_cost.rs`,
+    naming every variable this harness is steered by. Parquet on b1 then reports
+    1,002,438,763 — 3.44x the aerial tile's, against a 3.14x point ratio, which is the
+    sanity check the first number failed.
+
+    Worth stating plainly: two tiles agreeing to sixteen instructions in three hundred
+    million is not a coincidence, and it is the only reason this was caught.
+
+THE ANSWER — b1, `height_band_z`, 17,650,197 points
+
+                          2-parquet        4a-vopc      vopc / parquet
+    Instructions       1,002,438,763    778,841,287         0.78x
+    L1 hits            1,621,389,287  1,138,116,082         0.70x
+    LL hits               19,586,153      9,552,727         0.49x
+    RAM hits                  38,179      9,429,071       246.98x
+    wall clock             43.13 ms       83.52 ms          1.94x
+
+    VOPC EXECUTES 22% FEWER INSTRUCTIONS, TOUCHES 30% LESS MEMORY, AND MISSES ALL THE WAY TO
+    DRAM 247 TIMES MORE OFTEN.
+
+    Parquet's working set fits in cache almost perfectly: 38,179 RAM hits against 1.64
+    billion memory accesses is a miss rate of 0.002%. VOPC misses 9.4 million times, 0.8%.
+
+    That is the whole discrepancy. Callgrind's own cycle estimate says otherwise — 1.516 G
+    against 1.721 G, VOPC "cheaper" — because its model charges a RAM hit 35 cycles. Charge
+    a realistic DRAM stall instead and the model reproduces the measurement:
+
+        RAM penalty      parquet     vopc     predicted ratio     observed
+        35 (callgrind)   1.721 G   1.516 G        0.88x            1.94x
+        200 (realistic)  1.727 G   3.072 G        1.78x            1.94x
+
+    1.78 predicted against 1.94 observed, from cache counters alone. The remaining 8% is the
+    rest of the read path. The question run 30 opened is closed: the time is DRAM stalls, and
+    the fix is an access pattern, not an algorithm.
+
+WHY VOPC'S PATTERN IS WORSE, IN ORDER OF SUSPICION
+
+    Not yet separated — this run says WHERE the cost is, not WHICH of these produces it:
+
+    1. Three axis children plus their zone maps are three or four independent streams where
+       Parquet reads one column. Run 30 already showed VOPC issuing 3,108 reads to Parquet's
+       row groups at the same block target.
+    2. The `ext_storage` -> shred -> retag path materialises intermediates. `retag` walks the
+       declared dtype and REBUILDS a StructArray for a whole-column read; on a per-axis read
+       it should be a no-op, but that has not been verified against the profile.
+    3. Segment-per-block layout scatters buffers. 49,152-row blocks over a 250 MB file is
+       thousands of separately allocated buffers with no guaranteed adjacency.
+
+    The next measurement is `callgrind_annotate` on the existing
+    `target/gungraun/.../height_band_vopc.vopc/callgrind.*.out` to attribute the RAM hits to
+    functions. That file is already on disk; no re-run is needed.
+
+AND IT VINDICATES THE HALF OF THE HARNESS THAT LOOKED REDUNDANT
+
+    Run 30 concluded that Criterion answers "what will a user feel" and callgrind answers
+    "how much work is there". This run adds the third thing only callgrind sees: WHERE the
+    work lands in the memory hierarchy. Instruction count alone said VOPC was cheaper and
+    was wrong about the outcome; the cache counters in the same run said why.
+
+
+Run 34 — 2026-08-07 — attributed: it is memcpy
+------------------------------------------------
+
+`callgrind_annotate` over run 33's profile, which was already on disk. b1,
+`height_band_z`, 4a-vopc, main thread.
+
+    function                                    instructions        DRAM misses
+    <f64 as ALPFloat>::decode_slice_inplace    441,073,847 56.6%              ~0
+    __memcpy_avx_unaligned_erms                155,007,169 19.9%   4,427,171 98.3%
+    (everything else)                          182,760,271 23.5%              ~2%
+
+    MEMCPY IS 20% OF THE INSTRUCTIONS AND 98% OF THE DRAM MISSES.
+
+    That is the located cause, and it is candidate (3) from run 33's list: the read path
+    copies segment buffers rather than referencing them, and at 49,152-row blocks over a
+    250 MB file that is thousands of separate copies with no adjacency between them. ALP
+    decode is the larger share of the instructions and costs almost nothing in cache — it
+    walks a buffer linearly, which is exactly what a prefetcher handles.
+
+    So the fix is not "make decode faster". It is to stop copying, or to copy less often
+    into larger destinations. That is a read-path change in vortex-layout/vortex-file, not
+    an encoding change, and it is where the 1.94x against Parquet lives.
+
+AND THE INTEGER ARM DOES A THIRD OF THE WORK
+
+    height_band_z, b1        instructions      RAM hits    est. cycles    wall clock
+      4a-vopc  (f64)          778,841,287     9,429,071    1,515,897,202    83.5 ms
+      4a-int-coords           293,335,439     7,285,586      770,093,853    92.4 ms
+
+    2.66x FEWER INSTRUCTIONS, 23% fewer DRAM misses, half the estimated cycles — and it is
+    SLOWER on the clock. The instruction saving is ALP: an `i32` coordinate column is not an
+    ALP column, so `decode_slice_inplace` — 57% of the f64 arm's work — simply does not run.
+
+    The wall-clock inversion is not explained here and should not be guessed at. The most
+    likely candidate is thread parallelism: callgrind serialises threads and sums their
+    counts, so an arm that parallelises better wins on the clock while losing on the total.
+    Testing that needs per-thread wall-clock attribution, which neither half of this harness
+    currently does.
+
+    What it does establish, again and more strongly: the integer representation is doing
+    less work by a wide margin, and every remaining argument for `f64` coordinates is about
+    interop, never about cost.
+
+METHOD NOTE FOR ANYONE REPEATING THIS
+
+    The profile files are kept at
+    `target/gungraun/vopc-bench/decode_cost/projection/*/callgrind.*.out`, one per thread.
+    `callgrind_annotate` on the largest is the main thread. gungraun's reported totals are
+    the SUM across threads, so a per-function share taken from one file and a total taken
+    from the summary are not the same denominator — the percentages above are within the
+    main thread only.
+
+
+Run 35 — 2026-08-07 — the memcpy was ours; VOPC is faster than Parquet
+-----------------------------------------------------------------------
+
+Run 34 attributed the b1 read-path cost to `__memcpy_avx_unaligned_erms` and concluded it
+was "a read-path change in vortex-layout/vortex-file, not an encoding change". THAT
+CONCLUSION WAS WRONG. Both copies were in this repository's own benchmark arm. There is no
+upstream Vortex defect here, and the `docs/upstream/` proposal the handoff anticipated
+should not be written.
+
+HOW IT WAS LOCATED — one command, no re-run
+
+    `callgrind_annotate --tree=caller` on run 33's existing profile partitions a function's
+    cost across its call sites. For memcpy the partition is exact (the Ir column sums to
+    memcpy's 155,007,169):
+
+        caller                                        Ir           DLmr        DLmw
+        PrimitiveBuilder<f64>::append_primitive_array  141,212,200          0   2,206,275
+        VopcArm::query_case                (1x)         12,177,832  2,180,422   2,206,274
+        (six others)                                       ~1,617,137
+
+    17,650,197 points x 8 bytes = 141,201,576. The first caller's Dw is 141,201,400; the
+    second's Dr x 32 (AVX moves) is 141,201,728. BOTH ARE ONE COPY OF THE WHOLE Z COLUMN,
+    to within 176 bytes. Not thousands of scattered segment buffers — two whole-column
+    copies, which is a completely different defect from the one run 34 inferred.
+
+THE TWO COPIES
+
+    A. `crates/vopc-bench/src/arms/vopc.rs` — `p.as_slice::<f64>().to_vec()` copied the
+       entire decoded column solely in order to iterate it. The branch above it needs an
+       owned buffer because `decode_axis` transforms i32 counts into metres; the f64 branch
+       does not, and was paying for the symmetry.
+
+    B. `crates/vopc-bench/src/arms/vortex.rs` — `read_all()` yields a ChunkedArray holding
+       each block still encoded, which is cheap. Calling `execute::<PrimitiveArray>` on it
+       then canonicalises every chunk into ONE contiguous 141 MB buffer, which is walked
+       once and dropped. That buffer is larger than the 8 MB LL cache, so the walk misses
+       to DRAM on every line and the memcpy that built it misses again on the way in.
+
+    The Parquet arm never builds such a buffer. It iterates record batches — decode, count,
+    drop — so its working set is one batch and stays resident. THAT, not any property of
+    the format, is why run 33 found Parquet missing to RAM only 38,179 times against VOPC's
+    9,429,071. The two arms were answering the same question with different memory shapes.
+
+    This is the same class of defect as run 29's `QueryCase::FullScan` finding: an arm-shape
+    difference masquerading as a format difference. It is worth assuming there are more.
+
+MEASUREMENTS — b1, `height_band_z`, 17,650,197 points, VOPC_BLOCK_ROWS=49152
+
+                        run 33      +fix A      +fix A&B     parquet (control)
+    Instructions     778,841,287 766,946,031  624,974,168     1,002,438,777
+    L1 hits        1,138,116,082 1,121,876,520 701,426,548    1,621,345,355
+    LL hits            9,552,727   9,555,290    9,720,776        19,630,109
+    RAM hits           9,429,071   5,042,997      561,839            38,167
+    wall clock          83.52 ms    62.75 ms     36.10 ms          44.68 ms
+    vs parquet             1.94x       1.35x        0.81x                 —
+
+    VOPC IS NOW 1.24x FASTER THAN PARQUET ON THE CLOCK, executing 0.62x the instructions.
+    RAM hits fell 94.0%, from 247x Parquet's to 14.7x.
+
+    Each fix removed what it was predicted to remove:
+      - fix A: predicted 4,386,696 RAM hits (2,180,422 DLmr + 2,206,274 DLmw), observed
+        4,386,074. SIX HUNDRED AND TWENTY-TWO APART OUT OF 4.39 MILLION.
+      - fix B: predicted 141,212,200 instructions, observed 141,971,863 (the excess is the
+        builder scaffolding around the copy).
+
+    Control: Parquet moved 14 instructions in 1.002 billion and 12 RAM hits in 38,179
+    between the run-33 binary and the fix-A binary. The harness is stable; the movement is
+    all in the arm that changed. On the clock Parquet read 43.13 / 46.54 / 44.68 ms across
+    three sessions — about 8% of machine noise, against VOPC's 83.52 -> 36.10.
+
+THE CYCLE MODEL NOW SAYS NOTHING INTERESTING, WHICH IS THE POINT
+
+        RAM penalty      parquet     vopc     predicted ratio
+        35 (callgrind)   1.721 G   0.770 G        0.45x
+        200 (realistic)  1.727 G   0.862 G        0.50x
+
+    Run 33's model swung from 0.88x to 1.78x depending on what a DRAM stall was assumed to
+    cost, because stalls dominated. It now barely moves between the two assumptions. That
+    insensitivity is the evidence that the pathology is gone, and it is a better check than
+    either number on its own.
+
+    The model predicts 0.50x where the clock says 0.81x. The gap is the read path callgrind
+    cannot see — file open, layout construction, segment fetch, zone-map evaluation — and
+    is the next thing to look at if this is pushed further.
+
+CORRECTNESS
+
+    All 5 tests in `crates/vopc-bench/tests/vopc.rs` pass, including
+    `integer_coordinates_carry_the_same_points_as_f64_ones`, which checks VOPC's height-band
+    count against LAZ's over the same tile and so exercises both the f64 and the scaled
+    path through the changed code. Sizes cannot have regressed: nothing outside the read
+    path of the bench arm was touched, and no writer or encoder code was changed.
+
+RUN 32'S UNRESOLVED FILTER, RESOLVED
+
+    gungraun's positional FILTER is a wildcard over the WHOLE module path,
+    `FILENAME::GROUP::FUNCTION::ID`. Run 32's `-- projection` matched nothing because it is
+    not a substring search. `-- 'decode_cost::projection::height_band_[pv]*::*'` selects the
+    three non-LAZ projection benchmarks and turns a forty-minute run into a targeted one.
+    `--list` prints every path.
+
+A DEFECT IN THE CRITERION HALF, FOUND WHILE READING THE RESULTS, NOT YET FIXED
+
+    Criterion's baselines are keyed by `case/state/arm` and NOT by tile:
+    `target/criterion/height_band_z_warm/2-parquet/` holds exactly one base/new/upstream
+    triple. A b1 run and a default-tile run therefore write to the same directory, and the
+    reported `change:` compares two different INPUTS. That is why fix A's run announced
+    "-55% / -67% Performance has improved" for both arms — measuring b1 against a baseline
+    built from the 5.6 M-point aerial default. Every `change:` percentage in this file from
+    a cross-tile run is meaningless; the absolute times are fine.
+
+    This is trap 1 from the handoff in the other half of the harness. Both have one cause:
+    THE IDENTITY OF THE INPUT LIVES OUTSIDE THE BENCHMARK ID. gungraun cleared the env var
+    and silently measured the wrong tile; Criterion keys its baseline without the tile and
+    silently compares two. The fix is to make the tile a `BenchmarkId` parameter, with
+    `Throughput::Elements` so tiles compare in points/sec. It also needs artifact paths
+    keyed by tile — `ParquetArm::build` writes a fixed `arm2.parquet`, so two tiles in one
+    run would collide — and build caching, or the matrix re-encodes on every invocation.
+    The `upstream` baseline saved for the ALP comparison carries the same flaw.
+
+
+Run 36 — 2026-08-07 — the tile becomes part of the measurement's identity
+--------------------------------------------------------------------------
+
+Run 35 closed with a defect it had found but not fixed: Criterion keyed its baselines by
+`case/state/arm` and not by tile, so runs against different tiles overwrote one another and
+`change:` compared two INPUTS. This is that fix, and it is the same fix as trap 1 in the
+2026-08-07 handoff — both bugs are the identity of the input living outside the identity of
+the measurement.
+
+WHAT CHANGED
+
+    `VOPC_BENCH_TILE` now takes a `:`-separated list, and a benchmark is filed under
+    `case/state/arm/tile`:
+
+        height_band_z/warm/2-parquet/s1
+        height_band_z/warm/4a-ordering-only/s2
+
+    Verified: `target/criterion/height_band_z_warm/2-parquet/` now contains `s1` and `s2`
+    as separate directories, where before it held one unlabelled base/new/upstream triple.
+    `Throughput::Elements(points)` is set per benchmark, so the report carries points/sec —
+    the only figure in which two tiles of different size can be read against each other.
+    On the small tiles: parquet 394 Melem/s, 4a-ordering-only 376 Melem/s, LAZ 4.35 Melem/s.
+
+    A `Tile` carries a label taken from its file stem and reduced to characters safe in
+    both a path and a benchmark id; `Inputs::discover` refuses two tiles whose labels
+    collide, because filing two inputs under one id is the failure being fixed. `Inputs`
+    keeps its `tile` field, so the thirteen files that read it are untouched.
+
+TWO THINGS THAT HAD TO BE FIXED BEFORE A MATRIX WAS POSSIBLE AT ALL
+
+    1. ARMS NAME THEIR OUTPUT FOR THEMSELVES, NOT FOR THEIR INPUT. `ParquetArm::build`
+       writes `arm2.parquet` whatever source it is handed, and `CopcArm` writes
+       `arm1.copc.laz`. Two tiles in one run would have overwritten each other's artifacts
+       and timed whichever survived — a latent bug that the old one-tile-per-invocation
+       shape hid completely. Fixed by giving each tile its own artifact directory rather
+       than by renaming, which would have had to be repeated for every arm added later.
+
+    2. ARTIFACTS WERE REBUILT EVERY RUN, into a `TempDir` that was then deleted. A matrix
+       would re-encode every tile on every invocation. Artifacts now persist under
+       `VOPC_BENCH_ARTIFACT_DIR` with a JSON sidecar recording what they were built from:
+       the source's path, length and mtime, the arm, and every variable in `ENCODING_ENV`.
+       Reuse requires all of it to match and the artifact to still be present at its
+       recorded size. `VOPC_BENCH_NO_CACHE` disables it.
+
+       Verified to invalidate correctly: re-running with `VOPC_BLOCK_ROWS=8192` rebuilt
+       `4a-ordering-only.vortex` and its size moved 6,552,872 -> 6,482,552 bytes, which is
+       the smaller blocks showing up where they should. A cache that did not do this would
+       be worse than none, because it would measure one configuration under another's name.
+
+       `bench_encode` bypasses the cache and writes to its own scratch directory. It times
+       the build, so it must not read one; and it must not write into the cache either,
+       since each iteration overwrites what it wrote while the sidecar still declares the
+       file valid.
+
+COST, MEASURED HONESTLY
+
+    Setup for 9 arms x 2 tiles on the 2.5 MB tiles: 21.0 s cold, 12.7 s warm. Only 40%,
+    because at 570 k points encoding is cheap and what remains is the agreement gate, which
+    runs the full query set for every arm on every invocation and is NOT cached. The saving
+    is the encode, so it grows with tile size — on b1 it is most of the run.
+
+    CACHING THE AGREEMENT GATE IS THE NEXT OBVIOUS STEP and is deliberately not taken here:
+    the gate is the check that stops incorrect results being timed, and making it skippable
+    deserves more thought than an afternoon's refactor.
+
+A GAP THIS OPENED, AND CLOSED
+
+    `decode_cost.rs` reads `inputs.tile`, the first of the list. Left alone, a
+    `:`-separated value would have made the callgrind harness silently measure one tile and
+    report it under a name that does not say which — precisely the bug of run 33, recreated
+    by the fix for it. A gungraun benchmark id is fixed at compile time and cannot carry the
+    tile, so `decode_cost` now REFUSES a list rather than quietly taking the first entry.
+
+WHAT IS NOW STALE
+
+    Every Criterion baseline saved before this run, including the `upstream` baseline kept
+    for the affine-ALP comparison, was written under the old unlabelled id. They are
+    orphaned rather than wrong: nothing will read them, because no benchmark now has their
+    id. Re-save `upstream` before quoting an A/B against it.
+
+    Tests: 47 lib (three new, covering the label's derivation, its safety as a path and an
+    id, and the stemless case), 5 vopc, 2 copc + 1 pre-existing ignore. All pass.
+
+
+Run 37 — 2026-08-07 — every case on b1, on the tile-keyed harness
+-------------------------------------------------------------------
+
+First full-case run since runs 35 and 36. b1, 17,650,197 points, VOPC_BLOCK_ROWS=49152,
+warm cache. Ids now carry the tile, so these are filed under `<case>/warm/<arm>/b1` and are
+safe to compare against later runs.
+
+    arm                  full_scan*    window_lod   height_band_z    lod_refine
+    0-laz                   4.88 s        4.94 s        4.96 s        5.17 s
+    2-parquet              827.76 ms     173.78 ms      46.49 ms     171.85 ms
+    3-vortex                51.84*       244.58        211.06        248.50
+    3s-vortex-1chunk        50.82*       243.66        209.65        260.45
+    4a-ordering-only        54.41*         5.70         35.38         19.12
+    4a-int-coords           54.61*         5.13         71.77         18.45
+    4a-hilbert              53.72*         4.85         73.08         18.83
+    4a-dup-axes             81.05*         6.30         66.10         19.17
+
+    * FULL_SCAN IS NOT A COMPARISON. The Vortex-family arms answer it with a lazy
+      `scan(...).len()` — the row count off the footer, nothing decoded — so their ~51 ms
+      is a footer read against Parquet's 828 ms of actual decoding. This is the defect run
+      29 identified and deliberately left unfixed; it is still unfixed. Only the LAZ and
+      Parquet columns of that row mean anything.
+
+WHAT THE THREE REAL CASES SAY
+
+    WINDOW_LOD, the case the whole ordering exists for: the 4a arms take 4.85–6.30 ms
+    against Parquet's 173.78 and LAZ's 4.94 s. THIRTY TIMES FASTER THAN PARQUET, a thousand
+    times faster than LAZ. Arms 3 and 3s, same format and no ordering, are SLOWER than
+    Parquet at ~244 ms — so this is the level-major ordering and its zone maps, not Vortex.
+
+    LOD_REFINE: 4a at ~19 ms against Parquet's 172 ms, 9x. Same mechanism.
+
+    HEIGHT_BAND_Z: 4a-ordering-only at 35.38 ms against Parquet's 46.49 ms, 0.76x. This
+    reproduces run 35's 0.81x on an independent run, which is the confirmation that fix
+    mattering, and not a fluke of one measurement.
+
+THE HARNESS FOUND THE REST OF RUN 35'S DEFECT BY ITSELF
+
+    `4a-dup-axes` reads a FLAT `az` column — a single unshredded primitive, the easiest
+    read in the whole matrix, strictly less work than the `ext_storage` path that
+    `4a-ordering-only` takes. It should be the fastest arm on this case. It is 66.10 ms
+    against 35.38, NEARLY TWICE AS SLOW.
+
+    The reason is that run 35's fix was applied to ONE branch. `arms/vopc.rs:363` — the
+    `duplicate_axes` height-band branch — still calls `execute::<PrimitiveArray>` on the
+    whole scan and walks the resulting 141 MB buffer. So does `classification_ground`,
+    `tree_id_histogram`, and the `count_f32_filtered` / `count_in_window` / `read_f64`
+    helpers, and the same pattern is all over `arms/vortex.rs`, which is the likeliest
+    reason arms 3 and 3s sit at ~210 ms on a case Parquet answers in 46.
+
+    An arm doing less work and taking twice as long is the same signature as run 33, and
+    this time the harness produced it without anyone going looking. The remaining call
+    sites should be converted to `scan_fold`.
+
+    That also means ARMS 3, 3s AND 4a-dup-axes ARE CURRENTLY UNDERSTATED on height_band_z
+    and should not be quoted until they are converted.
+
+TWO OTHER READINGS
+
+    `4a-int-coords` and `4a-hilbert` cost 2x `4a-ordering-only` on height_band_z (71.77 and
+    73.08 against 35.38) while matching it on the other two cases. `with_hilbert` is built
+    on `with_scaled_coords`, so both are integer arms and the two curves agree to within
+    2% — THE CURVE IS NOT THE CAUSE. What they pay is `decode_axis`: a multiply-add per
+    value and an allocation per chunk, to turn stored counts back into metres. That is the
+    cost run 34 saw in instruction counts and could not then separate from threading.
+
+    `1-copc` is absent: three build attempts each lost points (15 of 17,650,197 on the last),
+    the nondeterministic copc-rs 0.5.0 defect. Set VOPC_BENCH_COPC_ALLOW_LOSS to include it
+    under a named exemption.
+
+    Four of the eight cases — height_above_ground, classification_ground, verticality,
+    tree_id_histogram — were skipped: b1 carries no Extra Bytes columns. Reporting them
+    against this tile requires a source that has them, not a change to the harness.
+
+
+Run 38 — 2026-08-07 — the copy removed everywhere, and `full_scan` made real
+------------------------------------------------------------------------------
+
+Run 35 fixed the whole-column materialisation in ONE query branch. Run 37 caught that
+directly — `4a-dup-axes`, which reads a flat unshredded column and should be the cheapest
+arm on `height_band_z`, measured twice `4a-ordering-only`. This converts every remaining
+branch, and fixes `full_scan`, which run 29 identified and left alone.
+
+b1, 17,650,197 points, VOPC_BLOCK_ROWS=49152, warm. ms unless marked.
+
+    arm                 full_scan   window_lod  height_band_z   lod_refine
+    0-laz                4.87 s       4.93 s       4.92 s        4.92 s
+    2-parquet            837.86       173.55       46.05         171.99
+    3-vortex             183.90        74.39       42.43          72.02
+    3s-vortex-1chunk     176.42        71.24       41.33          71.32
+    4a-ordering-only     180.83         5.37       35.81          19.00
+    4a-int-coords        105.67         5.17       12.27          18.76
+    4a-hilbert           115.24         5.20       13.25          18.26
+    4a-dup-axes          280.06         4.42       34.61          19.61
+
+    change against run 37, same tile and id, so these are comparable:
+
+    arm                 window_lod  height_band_z  lod_refine
+    0-laz                    -0%         -1%          -5%      <- control
+    2-parquet                -0%         -1%          +0%      <- control
+    3-vortex                -70%        -80%         -71%
+    3s-vortex-1chunk        -71%        -80%         -73%
+    4a-ordering-only         -6%         +1%          -1%      <- already fixed in run 35
+    4a-int-coords            +1%        -83%          +2%
+    4a-hilbert               +7%        -82%          -3%
+    4a-dup-axes             -30%        -48%          +2%
+
+    The two arms that were not touched moved 1%. The arm fixed in run 35 did not move.
+    Everything else fell by up to 83%. That pattern is the control working.
+
+`FULL_SCAN` NOW MEANS SOMETHING
+
+    The Vortex arms answered it with `scan(...).len()` — the row count off the footer,
+    nothing decoded — which made them 2,800x cheaper than LAZ. `arm3::decode_chunk` now
+    forces every leaf to canonical form, chunk by chunk. Canonicalising the chunk alone is
+    NOT enough: a canonical struct can still hold ALP- or bit-packed children, and an
+    extension column keeps its storage a level below that, so both are walked to the
+    leaves. Anything less restores the same defect in a smaller form.
+
+    The Vortex arms moved from ~51 ms to 105-280 ms, +232% to +255%. The result is now
+    orderable and believable: LAZ 5.81x Parquet, VOPC 0.13x to 0.33x. Cross-check against
+    run 29's instruction counts, which were taken with IO removed: Parquet did 17.6x more
+    work on `full_scan` than on `height_band_z`; here it takes 837.86/46.05 = 18.2x the
+    wall clock. Two independent instruments agreeing to within 3% is the reason to believe
+    the case is now measuring what it claims.
+
+    Every `full_scan` figure in runs 13-28 and 37 for a Vortex-family arm is superseded.
+
+AND THE INTEGER ARMS WERE NEVER SLOW — RUN 37'S EXPLANATION WAS WRONG
+
+    Run 37 recorded `4a-int-coords` and `4a-hilbert` at twice `4a-ordering-only` on
+    `height_band_z` and attributed it to `decode_axis`, the multiply-add turning stored
+    counts into metres. THAT WAS WRONG, and the harness said so: this run's regression
+    check flagged both arms 7-10% slower (p<=0.01) on a code path that had not been
+    touched, which is what sent anyone looking.
+
+    The cause is `axis_transform`. The `(scale, offset)` triple is METADATA ON THE COLUMN'S
+    DTYPE, but it was being reached through
+    `scan(artifact, None)?.execute::<StructArray>(ctx)` — MATERIALISING EVERY COLUMN OF THE
+    FILE to fetch three pairs of `f64`, on every query. Reading it from the footer instead,
+    via `VortexFile::dtype()`, reads no column data at all:
+
+        4a-int-coords  height_band_z   74.97 ms -> 12.27 ms   -83%
+        4a-hilbert     height_band_z   84.36 ms -> 13.25 ms   -82%
+
+    THE INTEGER ARMS ARE NOW THE FASTEST ON THIS CASE — 12.27 ms against Parquet's 46.05,
+    3.75x faster, and three times faster than the `f64` arm's 35.81. That agrees with run
+    29, which found on instruction counts alone that the integer arm does 15% LESS work and
+    warned specifically against quoting its wall clock as a property of integer storage.
+    Run 29 was right and run 37 repeated the mistake it warned about. The remaining argument
+    for `f64` coordinates is interop, and has never been cost.
+
+WHERE IT STANDS ON b1
+
+    window_lod        4a arms 4.42-5.37 ms against Parquet's 173.55   -> 32x
+    lod_refine        4a arms 18.3-19.6 ms against 171.99             ->  9x
+    height_band_z     4a-int-coords 12.27 ms against 46.05            ->  3.8x
+    full_scan         4a-int-coords 105.67 ms against 837.86          ->  7.9x
+
+    VOPC is now faster than Parquet on every case measured, having started this session
+    1.94x slower on one of them.
+
+STILL OUTSTANDING
+
+    `VopcArm::query` and `VortexArm::query` still materialise the whole table. That is
+    correct there — they compute the entire result set in one pass and are used only by the
+    agreement gate, which is not timed. They are not on any measured path.
+
+    Four cases — height_above_ground, classification_ground, verticality, tree_id_histogram
+    — remain unmeasured on b1, which carries no Extra Bytes columns. Their code paths were
+    converted here but are exercised only by the aerial tile.

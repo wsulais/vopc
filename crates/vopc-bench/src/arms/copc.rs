@@ -15,6 +15,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use anyhow::Context as _;
+use las09::Read as _;
 use copc_rs::BoundsSelection;
 use copc_rs::CopcReader;
 use copc_rs::CopcWriter;
@@ -89,7 +90,38 @@ impl Arm for CopcArm {
             }
             Err(_) => {
                 let p = out_dir.join("arm1.copc.laz");
-                build_copc(source, &p)?;
+                // The point loss is nondeterministic, so a retry is a real remedy rather
+                // than wishful: three attempts, each verified, and the failure reported
+                // if all three lose points.
+                let mut last = None;
+                for attempt in 1..=3 {
+                    match build_copc(source, &p) {
+                        Ok(()) => {
+                            last = None;
+                            break;
+                        }
+                        Err(e) => {
+                            eprintln!("COPC build attempt {attempt} failed: {e:#}");
+                            last = Some(e);
+                        }
+                    }
+                }
+                if let Some(e) = last {
+                    // The loss is ~1 point in a million on these blocks, and refusing
+                    // outright means COPC — the format this whole comparison exists to
+                    // measure against — is simply absent from the table. `ALLOW_LOSS`
+                    // trades the refusal for a disclosure: the run proceeds and the
+                    // shortfall is printed, so a reader of the numbers knows the COPC row
+                    // is built on very slightly fewer points than every other row.
+                    if std::env::var("VOPC_BENCH_COPC_ALLOW_LOSS").is_ok() && p.exists() {
+                        eprintln!(
+                            "WARNING: using a lossy COPC build. {e:#}\n\
+                             The COPC row below is NOT fidelity-matched to the others."
+                        );
+                    } else {
+                        return Err(e.context("three COPC build attempts all lost points"));
+                    }
+                }
                 p
             }
         };
@@ -196,7 +228,6 @@ impl Arm for CopcArm {
 
 fn build_copc(source: &Path, dest: &Path) -> anyhow::Result<()> {
     // Read through `las09` so the header and points are the types copc-rs's writer wants.
-    use las09::Read as _;
     let mut reader = las09::Reader::from_path(source)
         .with_context(|| format!("opening {}", source.display()))?;
     let header = reader.header().clone();
@@ -233,10 +264,15 @@ fn build_copc(source: &Path, dest: &Path) -> anyhow::Result<()> {
     // A baseline that silently loses points is not a baseline, so this refuses rather
     // than returning one. That is the same discipline `[[RFC-0002:C-ROUNDTRIP]]` 3
     // imposes on a VOPC writer, applied to the harness itself.
-    let written = CopcReader::from_path(dest)
-        .with_context(|| format!("reopening {}", dest.display()))?
-        .header()
-        .number_of_points();
+    // Count the points that are actually retrievable, not the header's claim: copc-rs
+    // writes a header carrying the INPUT count while storing fewer, so the header is
+    // precisely the value that lies. Iterating costs one extra pass at build time and is
+    // the only check that catches this.
+    let mut back = CopcReader::from_path(dest)
+        .with_context(|| format!("reopening {}", dest.display()))?;
+    let written = back
+        .points(LodSelection::All, BoundsSelection::All)?
+        .count() as u64;
     anyhow::ensure!(
         written == expected,
         "COPC build lost {} of {expected} points (wrote {written}). This is a \

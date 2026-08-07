@@ -18,3 +18,8 @@ target/
 *.laz
 *.las
 *.crate
+
+# Extracted benchmark tiles live under /tank/temp/geovortex
+
+# indxr index cache
+.indxr-cache/
