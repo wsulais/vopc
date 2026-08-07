@@ -3165,3 +3165,86 @@ WHAT THIS POINTS AT
     runs 24-26 is the obvious instrument to try on it. `intensity` at 13.7% is second.
 
     Hilbert is 3-5% smaller than Morton at every density in the sweep, consistent and small.
+
+
+Run 41 — 2026-08-07 — gps_time: the cost is the ordering, not the type
+-------------------------------------------------------------------------
+
+Run 40 found `gps_time` to be 27.5% of a dense tile and named it the largest available
+size win. The question put to it was whether storing it as a datetime would help. Measured
+against a real scanner file, `/tank/work/zipmnt2/Block_1/Scanner1/20260615104055494.las`:
+
+    1,133,871,909 points, LAS 1.2 POINT FORMAT 3, 38.55 GB uncompressed,
+    294.7 x 274.4 m, 14,023 pts/m2.
+
+WHAT gps_time ACTUALLY LOOKS LIKE
+
+    - Range 1,781,509,255.494 to 1,781,510,801.575: a span of 1546 s, 25.8 minutes.
+    - MONOTONIC in file order. 99.9% of values distinct.
+    - Consecutive gaps are dominated by ONE value: 0.5 us on 74% of points, 0.7 us on 17%,
+      0.2 us on 9%. A ~2 MHz pulse rate, and about 1.1 bits of entropy per gap.
+    - Values sit on NO decimal grid: the residual against a 1 ns, 100 ns, 1 us, 10 us or
+      1 ms tick is 0.25 ticks, which is what uniformly distributed values give. They sit on
+      the f64 grid, whose ULP at 1.78e9 is 2^-22 s = 238 ns.
+
+THE ANSWER: A DATETIME TYPE IS ROUGHLY A WASH; TIME ORDER IS WORTH 2-10x
+
+    bytes per point for the gps_time column alone
+
+      raw f64                                                   8.000
+      lossless i64, ticks of 2^-22 s, FOR+bitpack, SCRAMBLED     4.125   (33 bits)
+      VORTEX TODAY, Morton order (4a-ordering-only)              3.781   measured
+      VORTEX TODAY, file order (3-vortex)                        3.357   measured
+      i64 delta, TIME ORDER, bitpacked on max delta              1.500   (1 us ticks)
+      i64 delta, TIME ORDER, with RLE or a dictionary          ~0.2-0.4  (1.1 bits entropy)
+
+    Vortex at 3.781 B/point is 30.2 bits, ALREADY BETTER than the 33 bits a naive lossless
+    integer conversion of the whole range would need. So converting the column to a datetime
+    and bit-packing it would gain nothing and might lose a little. THE TYPE IS NOT THE
+    PROBLEM.
+
+    What is worth having is DELTA ALONG THE TIME AXIS. Three quarters of consecutive gaps
+    are the same number. In time order that column is nearly free; in any other order it is
+    incompressible noise, because the deltas become the differences between arbitrary points
+    of a 25-minute window.
+
+    VOPC's Morton ordering is precisely what forecloses it, and the direct measurement of
+    that is b3 in the two orders: 3.357 B/point in file order against 3.781 in Morton, a
+    12.6% penalty for the reordering itself — AND the loss of the 2-10x that delta coding
+    would otherwise give. That second part is the real cost and it does not show up as a
+    regression anywhere, because the harness has never had a time-ordered arm to compare to.
+
+    This is why LAZ wins on this column: its chunks are in acquisition order and it
+    delta-codes against a running predictor. It is not a better coder, it is a better
+    ordering for this one column.
+
+AND A CORRECTNESS TRAP IN THE DATETIME IDEA
+
+    Any fixed-tick integer encoding of this data is LOSSY. The values are not on a decimal
+    grid, so a microsecond or 100 ns datetime rounds them; the observed 0.2 us and 0.7 us
+    gaps cannot be represented at 1 us at all. The only lossless integer form is ticks of
+    2^-22 s, i.e. the f64 grid itself, which is the affine-ALP construction of runs 24-26.
+    `[[RFC-0002:C-ROUNDTRIP]]` requires bit-exact round-trip, so a datetime column would
+    have to justify itself against that clause and cannot simply be asserted.
+
+WHAT TO TRY NEXT, IN ORDER
+
+    1. Per-block FOR on gps_time. Blocks are 49,152 spatially local rows, and a scanner
+       sweeps, so points near each other in space are often near each other in TIME. If a
+       block's time span is a small fraction of the file's, the range per block collapses
+       and bitpacking gets most of the win back WITHOUT changing the row order. This is
+       cheap to test and is the first thing to measure.
+    2. Failing that, a per-block time permutation stored alongside — pay a few bits of index
+       to recover delta coding within the block.
+    3. Only then consider the column type.
+
+THE FILE ITSELF CANNOT YET BE BENCHMARKED
+
+    Two blockers, both real:
+      - POINT FORMAT 3 is outside the profile. `Columns::from_las` refuses anything but 6,
+        7 and 8 per `[[RFC-0002:C-ATTRS]]`, and format 3 is the legacy record: it carries
+        gps_time and RGB but has no scanner_channel and no extended classification flags.
+        It has `point_source_id`, which is what was wanted, but not `scanner_channel`.
+      - 1.13 G POINTS. In core that is 160-300 GB at the rates run 39 measured. Only the
+        streaming flat-arm path could touch it, and the VOPC arms still have no out-of-core
+        ingest, so the arms that matter cannot be built at all.
