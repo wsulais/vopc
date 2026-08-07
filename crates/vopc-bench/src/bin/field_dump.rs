@@ -61,6 +61,16 @@ fn field_sizes(path: &std::path::Path) -> anyhow::Result<BTreeMap<String, u64>> 
         vortex::buffer::Buffer::copy_from(bytes.as_slice()).into_byte_buffer(),
     )?;
 
+    // `FIELD_DUMP_RAW` prints every leaf path, which is how a schema rule is checked:
+    // `[[RFC-0002:C-ATTRS]]` 1a omits `flags.overlap` and `scan.channel` for the legacy
+    // formats, and only the leaf list can show that they are absent rather than zero.
+    if std::env::var("FIELD_DUMP_RAW").is_ok() {
+        eprintln!("--- leaf paths ---");
+        for (p, size) in file.footer().compressed_field_sizes()?.iter() {
+            eprintln!("  {p:<44}{size:>12}");
+        }
+    }
+
     // The footer already carries a rollup entry at every interior path — `$.position` is
     // the sum of its three axes — so ONLY one-part paths may be summed. Adding the children
     // too would double-count every shredded column.
