@@ -3328,3 +3328,88 @@ A DATA-QUALITY DEFECT IN THE SOURCE
     record the wrong interpretation; one that believes the values will contradict the
     source. Worth a refusal or at least a loud warning, and it is the second defect this
     harness has found in someone else's writer.
+
+
+Run 43 — 2026-08-07 — compact encodings: 2.4x smaller, and it is all Pco
+--------------------------------------------------------------------------
+
+`BtrBlocksCompressorBuilder::with_compact` had never been tried. Every size in this file
+before now was measured without it. Its own documentation claims better ratios "especially
+for floating-point heavy datasets", which is what this profile is: `position` is three
+`f64` axes worth 39-58% of a file and `gps_time` another `f64` worth 27.5% of a dense tile.
+The `pco`, `zstd` and `unstable_encodings` features it needs were ALREADY ENABLED in this
+build, so it cost no dependency change and had simply never been switched on.
+
+THE SIZE WIN IS LARGE
+
+    scan-fmt3.las, 3,000,000 points of the real scanner file, arm 3-vortex
+
+        setting          bytes         B/pt    write
+        default       42,616,572      14.21    8.00 M pts/s
+        pco           17,782,884       5.93    7.01 M pts/s
+        compact       17,782,884       5.93    6.95 M pts/s
+
+    2.40x SMALLER. And `pco` and `compact` are BYTE-IDENTICAL — same md5. `with_compact`
+    adds Zstd for strings and binary as well as Pco for numerics, and this profile has no
+    string or binary column for those schemes to apply to, so Zstd contributes exactly
+    nothing here. THE WIN IS ENTIRELY Pco, which matters because the two are separable and
+    only one of them has to be paid for.
+
+    per field, B/pt          default   pco     ratio
+      position                7.605   3.359    2.26x
+      color                   3.869   0.834    4.64x
+      intensity               2.002   1.537    1.30x
+      gps_time                0.554   0.158    3.51x
+      returns                 0.098   0.018    5.44x
+
+    On b3, 67,250,811 points, against the COPC baseline:
+
+        arm                default   compact    vs copc (5.88 B/pt)
+        4a-ordering-only    13.79      7.24     2.35x -> 1.23x
+        4a-hilbert          12.77      6.62     2.17x -> 1.13x
+
+    Run 40 said the size gap against COPC was attributes rather than density. It was also,
+    to a degree nobody had measured, a compressor that was never asked for its best.
+
+AND IT COSTS DECODE, IN PROPORTION TO WHAT IS DECODED
+
+    Same tile, warm, pco/default. `0-laz` and `2-parquet` are controls and moved <= 3%,
+    which is how one knows the rest is real.
+
+        case             4a arms       3-vortex
+        window_lod      1.20-1.25x      1.89x
+        lod_refine      1.17-1.20x      2.02x
+        height_band_z   1.88-2.43x      1.85x
+        full_scan       2.09-2.83x      2.55x
+
+    THE PENALTY TRACKS HOW MUCH GETS DECODED. Where the level-major ordering prunes hard —
+    `window_lod`, `lod_refine` — it is about 20%, because most blocks are never touched.
+    Where everything is read it is 2-3x. Arm 3, which has no ordering to prune with, pays
+    roughly double everywhere.
+
+    One case FLIPS: `height_band_z` on 4a-ordering-only is 7.05 ms by default, beating
+    Parquet's 8.25, and 13.26 ms under Pco, losing to it.
+
+    So this is a genuine trade and not a free win. For the case VOPC exists to serve — a
+    windowed level-bounded read — it is 2.4x the size for about 20% of the time, which is a
+    good bargain. For a full scan it is a bad one. It should be a per-file decision, and it
+    is one a writer can make: nothing about the format requires both files to choose alike.
+
+TWO DEFECTS THIS SHOOK OUT
+
+    1. `VOPC_COMPACT` was not in `measure::ENCODING_ENV`, so a compact artifact and a
+       default one had the SAME cache fingerprint and would have silently substituted for
+       one another. The constant's own comment says "Adding a new encoding knob means adding
+       it here", and the first new encoding knob since it was written did not. Fixed.
+    2. The format-3 work of run 41 made `flags.overlap` and `scan.channel` conditional in
+       the VORTEX arm and not in the PARQUET one, which went on emitting a zero-length
+       `overlap` child of a three-million-row struct. It panicked in `arrow-array` the first
+       time a Parquet artifact was built from a legacy-format tile. The format-3 smoke test
+       had built only the COPC and VOPC arms, so it never touched the path. Fixed both.
+
+NOT YET DONE
+
+    This is an environment knob, so comparing settings takes two runs. Promoting it to a
+    first-class arm — `4a-pco` beside `4a-ordering-only` in ONE run, with `change:` doing
+    the work — needs the setting threaded through `write_options` rather than read from the
+    environment inside it. That is the natural next step and is not done here.

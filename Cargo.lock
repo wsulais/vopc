@@ -3939,6 +3939,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arrow",
+ "bytemuck",
  "copc-rs",
  "criterion",
  "futures",
@@ -3952,6 +3953,7 @@ dependencies = [
  "thiserror 2.0.19",
  "tokio",
  "vortex",
+ "vortex-btrblocks",
  "vortex-geo",
 ]
 

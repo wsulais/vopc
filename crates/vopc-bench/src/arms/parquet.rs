@@ -126,45 +126,43 @@ pub fn to_record_batch(c: &Columns) -> anyhow::Result<RecordBatch> {
     fields.push(Field::new("classification", DataType::UInt8, false));
     arrays.push(Arc::new(UInt8Array::from(c.classification.clone())));
 
+    // `overlap` and `channel` are present if and only if the source format carries them,
+    // per [[RFC-0002:C-ATTRS]] 1a. The legacy formats 0-3 have neither, and emitting a
+    // zero-length child of an otherwise full struct is not "absent" — it is malformed.
+    let mut flag_names: Vec<&str> = vec!["synthetic", "key_point", "withheld"];
+    let mut flag_arrays: Vec<ArrayRef> = vec![
+        Arc::new(BooleanArray::from(c.synthetic.clone())),
+        Arc::new(BooleanArray::from(c.key_point.clone())),
+        Arc::new(BooleanArray::from(c.withheld.clone())),
+    ];
+    if c.has_overlap() {
+        flag_names.push("overlap");
+        flag_arrays.push(Arc::new(BooleanArray::from(c.overlap.clone())));
+    }
     let (flag_field, flag_children) = struct_field(
         "flags",
-        ["synthetic", "key_point", "withheld", "overlap"]
-            .iter()
-            .map(|n| Field::new(*n, DataType::Boolean, false))
-            .collect(),
+        flag_names.iter().map(|n| Field::new(*n, DataType::Boolean, false)).collect(),
     );
     fields.push(flag_field);
-    arrays.push(Arc::new(StructArray::new(
-        flag_children,
-        vec![
-            Arc::new(BooleanArray::from(c.synthetic.clone())) as ArrayRef,
-            Arc::new(BooleanArray::from(c.key_point.clone())),
-            Arc::new(BooleanArray::from(c.withheld.clone())),
-            Arc::new(BooleanArray::from(c.overlap.clone())),
-        ],
-        None,
-    )));
+    arrays.push(Arc::new(StructArray::new(flag_children, flag_arrays, None)));
 
-    let (scan_field, scan_children) = struct_field(
-        "scan",
-        vec![
-            Field::new("angle", DataType::Int16, false),
-            Field::new("direction_positive", DataType::Boolean, false),
-            Field::new("edge_of_flight_line", DataType::Boolean, false),
-            Field::new("channel", DataType::UInt8, false),
-        ],
-    );
+    let mut scan_fields = vec![
+        Field::new("angle", DataType::Int16, false),
+        Field::new("direction_positive", DataType::Boolean, false),
+        Field::new("edge_of_flight_line", DataType::Boolean, false),
+    ];
+    let mut scan_arrays: Vec<ArrayRef> = vec![
+        Arc::new(Int16Array::from(c.scan_angle.clone())),
+        Arc::new(BooleanArray::from(c.scan_direction.clone())),
+        Arc::new(BooleanArray::from(c.edge_of_flight_line.clone())),
+    ];
+    if c.has_scanner_channel() {
+        scan_fields.push(Field::new("channel", DataType::UInt8, false));
+        scan_arrays.push(Arc::new(UInt8Array::from(c.scanner_channel.clone())));
+    }
+    let (scan_field, scan_children) = struct_field("scan", scan_fields);
     fields.push(scan_field);
-    arrays.push(Arc::new(StructArray::new(
-        scan_children,
-        vec![
-            Arc::new(Int16Array::from(c.scan_angle.clone())) as ArrayRef,
-            Arc::new(BooleanArray::from(c.scan_direction.clone())),
-            Arc::new(BooleanArray::from(c.edge_of_flight_line.clone())),
-            Arc::new(UInt8Array::from(c.scanner_channel.clone())),
-        ],
-        None,
-    )));
+    arrays.push(Arc::new(StructArray::new(scan_children, scan_arrays, None)));
 
     fields.push(Field::new("user_data", DataType::UInt8, false));
     arrays.push(Arc::new(UInt8Array::from(c.user_data.clone())));

@@ -304,19 +304,71 @@ pub fn block_row_cap() -> Option<usize> {
         .map(|v| v.parse::<usize>().expect("VOPC_BLOCK_ROWS must be a row count"))
 }
 
+/// Which extra encoding schemes to offer the compressor.
+///
+/// `with_compact` adds Zstd for strings and binary AND Pco for integers and floats, and its
+/// documentation claims better ratios "especially for floating-point heavy datasets". This
+/// profile is exactly that: `position` is three `f64` axes worth 39-58% of a file, and
+/// `gps_time` another `f64` worth 27.5% of a dense tile. Every size in `EVIDENCE.txt`
+/// before run 43 was measured with none of it.
+///
+/// The two are separable because they are not the same bet. Pco is a numeric codec and is
+/// where the win on this data must come from; Zstd is a general byte compressor whose
+/// schemes here apply to strings and binary, of which this profile has NONE. Keeping a
+/// `Pco` setting distinct from `Compact` is what lets a size win be attributed to one of
+/// them rather than assumed, and lets a decode cost be blamed correctly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encodings {
+    /// The stock compressor.
+    Default,
+    /// Pco for integers and floats, and nothing else.
+    Pco,
+    /// Everything `with_compact` offers: Pco plus Zstd.
+    Compact,
+}
+
+/// Extra encodings for this run, from `VOPC_COMPACT`.
+///
+/// Unset or `0` is [`Encodings::Default`], `pco` is [`Encodings::Pco`], anything else is
+/// [`Encodings::Compact`]. This is named in `measure::ENCODING_ENV`, so artifacts built
+/// under different settings do not collide in the cache.
+#[must_use]
+pub fn encodings() -> Encodings {
+    match std::env::var("VOPC_COMPACT").unwrap_or_default().as_str() {
+        "" | "0" => Encodings::Default,
+        "pco" | "Pco" | "PCO" => Encodings::Pco,
+        _ => Encodings::Compact,
+    }
+}
+
 pub fn write_options(session: &VortexSession) -> vortex::file::VortexWriteOptions {
     let opts = session.write_options();
     let target = std::env::var("VOPC_BLOCK_TARGET")
         .ok()
         .map(|v| v.parse::<u64>().expect("VOPC_BLOCK_TARGET must be a byte count"));
     let rows = block_row_cap();
-    if target.is_none() && rows.is_none() {
+    let enc = encodings();
+    if target.is_none() && rows.is_none() && enc == Encodings::Default {
         return opts;
     }
     let mut builder = vortex::file::WriteStrategyBuilder::default()
         .with_data_block_row_maximum(rows);
     if let Some(bytes) = target {
         builder = builder.with_data_block_target_bytes(Some(bytes));
+    }
+    let base = ::vortex::compressor::BtrBlocksCompressorBuilder::default;
+    match enc {
+        Encodings::Default => {}
+        Encodings::Pco => {
+            builder = builder.with_btrblocks_builder(
+                base()
+                    .with_new_scheme(&::vortex_btrblocks::schemes::integer::PcoScheme)
+                    .with_new_scheme(&::vortex_btrblocks::schemes::float::PcoScheme),
+            );
+        }
+        Encodings::Compact => {
+            builder = builder.with_btrblocks_builder(base().with_compact());
+        }
     }
     opts.with_strategy(builder.build())
 }

@@ -32,6 +32,7 @@
 pub mod arm;
 pub mod arms;
 pub mod columns;
+pub mod spill;
 pub mod extra;
 pub mod measure;
 pub mod morton;

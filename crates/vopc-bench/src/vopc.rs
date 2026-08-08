@@ -194,6 +194,127 @@ pub struct Sorted {
 /// grid must be sized against: a grid's own cell count says how finely space *could* be
 /// divided, not how much of it holds anything, and over thin or planar data those differ
 /// by orders of magnitude.
+/// Accumulates [`occupancy_by_level`] over a key stream arriving in sorted order.
+///
+/// The in-core form needs every key resident. Occupancy is a count of prefix CHANGES,
+/// though, so it only ever looks at the previous key — which makes it computable over a
+/// stream of sorted runs, one partition at a time, provided the runs arrive in key order.
+/// That is what the out-of-core ingest has.
+#[derive(Debug)]
+pub struct OccupancyCounter {
+    previous: Vec<Option<u64>>,
+    counts: Vec<u64>,
+}
+
+impl OccupancyCounter {
+    /// A counter for every level of `curve`.
+    #[must_use]
+    pub fn new(curve: &Curve) -> Self {
+        let n = curve.max_level() as usize + 1;
+        Self { previous: vec![None; n], counts: vec![0; n] }
+    }
+
+    /// Feed one key. Keys MUST arrive in non-decreasing order.
+    pub fn push(&mut self, curve: &Curve, key: u64) {
+        for level in 0..self.counts.len() {
+            let cell = curve.prefix(key, level as u8);
+            if self.previous[level] != Some(cell) {
+                self.counts[level] += 1;
+                self.previous[level] = Some(cell);
+            }
+        }
+    }
+
+    /// Occupied cells per level.
+    #[must_use]
+    pub fn finish(self) -> Vec<u64> {
+        self.counts
+    }
+}
+
+/// The spread depth for every level, given occupancy.
+///
+/// Public so the out-of-core ingest can reproduce exactly what [`LevelAssignment::build`]
+/// computes, rather than approximating it and quietly producing a different assignment.
+#[must_use]
+pub fn spread_by_level(curve: &Curve, node_capacity: usize, occupancy: &[u64]) -> Vec<u8> {
+    (0..=curve.max_level())
+        .map(|l| spread_depth(curve, l, node_capacity, occupancy))
+        .collect()
+}
+
+/// Level assignment over keys arriving in CURVE ORDER, with state bounded by level count.
+///
+/// [`LevelAssignment::build`] keeps two maps keyed by `(level, cell)` that grow with the
+/// data — for a billion points that is the whole file in a `HashMap`. In curve order they
+/// collapse to two arrays indexed by level, because a cell at level L is a PREFIX of the
+/// key: keys arrive non-decreasing, so prefixes do too, so exactly one node and one
+/// sub-cell are live per level and anything left behind can never be revisited.
+///
+/// This is a different procedure from the in-core one, which walks points in input order
+/// and therefore keeps a different representative for each cell. `[[RFC-0001:C-ORDER]]` 4
+/// permits that: it constrains the properties of the result, not the method. The two agree
+/// on every property the clause names and will not agree row for row.
+#[derive(Debug)]
+pub struct StreamingLevels {
+    max_level: u8,
+    capacity: usize,
+    spread: Vec<u8>,
+    node: Vec<Option<u64>>,
+    node_taken: Vec<usize>,
+    sub: Vec<Option<u64>>,
+    sub_taken: Vec<bool>,
+}
+
+impl StreamingLevels {
+    /// Build from a curve, a per-node capacity and the occupancy of the whole dataset.
+    #[must_use]
+    pub fn new(curve: &Curve, node_capacity: usize, occupancy: &[u64]) -> Self {
+        let n = curve.max_level() as usize + 1;
+        Self {
+            max_level: curve.max_level(),
+            capacity: node_capacity,
+            spread: spread_by_level(curve, node_capacity, occupancy),
+            node: vec![None; n],
+            node_taken: vec![0; n],
+            sub: vec![None; n],
+            sub_taken: vec![false; n],
+        }
+    }
+
+    /// The level this key lands at. Keys MUST arrive in non-decreasing order.
+    pub fn assign(&mut self, curve: &Curve, key: u64) -> u8 {
+        let mut level = 0u8;
+        loop {
+            let i = level as usize;
+            let node = curve.prefix(key, level);
+            let sub = curve.prefix(key, (level + self.spread[i]).min(self.max_level));
+
+            // Leaving a cell is final, so its counters reset rather than accumulate.
+            if self.node[i] != Some(node) {
+                self.node[i] = Some(node);
+                self.node_taken[i] = 0;
+            }
+            if self.sub[i] != Some(sub) {
+                self.sub[i] = Some(sub);
+                self.sub_taken[i] = false;
+            }
+
+            // One point per sub-cell, and at maximum depth accept regardless: a full cell
+            // has nowhere to send the overflow, and a partition that drops rows is not a
+            // partition.
+            if (self.node_taken[i] < self.capacity && !self.sub_taken[i])
+                || level >= self.max_level
+            {
+                self.node_taken[i] += 1;
+                self.sub_taken[i] = true;
+                return level;
+            }
+            level += 1;
+        }
+    }
+}
+
 fn occupancy_by_level(curve: &Curve, sorted_keys: &[u64]) -> Vec<u64> {
     (0..=curve.max_level())
         .map(|level| {

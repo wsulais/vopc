@@ -5,13 +5,13 @@
       "id": "6",
       "subject": "Extend the profile to LAS point format 3",
       "description": "Columns::from_las/stream_las refuse formats outside 6-8. Widen to accept format 3 (legacy: gps_time + RGB, no scanner_channel, packed return/flag bits, scan_angle_rank as i8 degrees). Verify the las crate normalises it into the same Point shape, check what is genuinely absent vs zero, and note the RFC-0002 C-ATTRS governance implication.",
-      "status": "in_progress",
+      "status": "completed",
       "activeForm": "Extending the profile to format 3",
       "metadata": {},
       "blocks": [],
       "blockedBy": [],
       "createdAt": 1786139266822,
-      "updatedAt": 1786139486642
+      "updatedAt": 1786140380219
     },
     {
       "id": "7",

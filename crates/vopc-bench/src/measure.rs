@@ -289,6 +289,7 @@ const ENCODING_ENV: &[&str] = &[
     "VORTEX_ALP_AFFINE",
     "VORTEX_SHRED_EXTENSIONS",
     "VOPC_BENCH_COPC_ALLOW_LOSS",
+    "VOPC_COMPACT",
 ];
 
 /// What an artifact on disk was built from. Any difference means rebuild.

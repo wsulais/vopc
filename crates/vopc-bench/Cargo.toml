@@ -22,8 +22,10 @@ arrow.workspace = true
 parquet.workspace = true
 vortex.workspace = true
 vortex-geo.workspace = true
+vortex-btrblocks.workspace = true
 tokio.workspace = true
 futures.workspace = true
+bytemuck.workspace = true
 
 # Deterministic CPU-cost benches. Optional so that an ordinary `cargo bench` does not
 # require valgrind on PATH; see benches/decode_cost.rs.
