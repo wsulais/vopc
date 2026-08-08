@@ -100,9 +100,50 @@ pub fn registry() -> Vec<Box<dyn Arm>> {
         Box::new(parquet::ParquetArm),
         Box::new(vortex::VortexArm::chunked()),
         Box::new(vortex::VortexArm::single_chunk()),
+        // The representation x curve x encoding matrix. The first three keep the names
+        // every measurement before run 44 used; the rest complete the factorial, which had
+        // no f64+Hilbert cell at all and so could not separate the curve from the
+        // representation. See `VopcArm::matrix`.
+        //
+        //   arm                    position   curve     encodings
+        //   4a-ordering-only       f64        Morton    default
+        //   4a-int-coords          i32        Morton    default
+        //   4a-hilbert             i32        Hilbert   default
+        //   4a-f64-hilbert         f64        Hilbert   default
+        //   4a-*-pco               as above             Pco
         Box::new(vopc::VopcArm::default()),
         Box::new(vopc::VopcArm::with_scaled_coords()),
         Box::new(vopc::VopcArm::with_hilbert()),
+        Box::new(vopc::VopcArm::matrix(
+            "4a-f64-hilbert",
+            false,
+            crate::morton::CurveKind::Hilbert,
+            vortex::Encodings::Default,
+        )),
+        Box::new(vopc::VopcArm::matrix(
+            "4a-pco",
+            false,
+            crate::morton::CurveKind::Morton,
+            vortex::Encodings::Pco,
+        )),
+        Box::new(vopc::VopcArm::matrix(
+            "4a-int-pco",
+            true,
+            crate::morton::CurveKind::Morton,
+            vortex::Encodings::Pco,
+        )),
+        Box::new(vopc::VopcArm::matrix(
+            "4a-hilbert-pco",
+            true,
+            crate::morton::CurveKind::Hilbert,
+            vortex::Encodings::Pco,
+        )),
+        Box::new(vopc::VopcArm::matrix(
+            "4a-f64-hilbert-pco",
+            false,
+            crate::morton::CurveKind::Hilbert,
+            vortex::Encodings::Pco,
+        )),
         Box::new(vopc::VopcArm::with_duplicated_axes()),
         Box::new(Pending::new(
             "4b-cell-aligned",

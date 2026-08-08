@@ -332,6 +332,9 @@ pub enum Encodings {
 /// Unset or `0` is [`Encodings::Default`], `pco` is [`Encodings::Pco`], anything else is
 /// [`Encodings::Compact`]. This is named in `measure::ENCODING_ENV`, so artifacts built
 /// under different settings do not collide in the cache.
+///
+/// An arm carrying its own [`Encodings`] overrides this; the variable remains so that the
+/// arms which do not can still be swept without editing the registry.
 #[must_use]
 pub fn encodings() -> Encodings {
     match std::env::var("VOPC_COMPACT").unwrap_or_default().as_str() {
@@ -341,13 +344,26 @@ pub fn encodings() -> Encodings {
     }
 }
 
+/// Write options for an arm that takes whatever `VOPC_COMPACT` says.
 pub fn write_options(session: &VortexSession) -> vortex::file::VortexWriteOptions {
+    write_options_with(session, encodings())
+}
+
+/// Write options for an arm that names its own encodings.
+///
+/// Threaded as an argument rather than read from the environment inside here, so that two
+/// arms differing only in their compressor can be measured in ONE run and compared by
+/// Criterion directly. Read from the environment, the comparison took two runs and a saved
+/// baseline, which is how run 43 had to do it.
+pub fn write_options_with(
+    session: &VortexSession,
+    enc: Encodings,
+) -> vortex::file::VortexWriteOptions {
     let opts = session.write_options();
     let target = std::env::var("VOPC_BLOCK_TARGET")
         .ok()
         .map(|v| v.parse::<u64>().expect("VOPC_BLOCK_TARGET must be a byte count"));
     let rows = block_row_cap();
-    let enc = encodings();
     if target.is_none() && rows.is_none() && enc == Encodings::Default {
         return opts;
     }

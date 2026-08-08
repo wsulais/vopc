@@ -92,6 +92,13 @@ pub struct VopcArm {
     /// cell addressing actually need — and, because sorted rows put a cell's points
     /// consecutively, should run-length encode the way the `level` column does.
     pub cell_level: Option<u8>,
+    /// Which encoding schemes the compressor may choose from.
+    ///
+    /// Carried on the arm rather than read from the environment so that two arms differing
+    /// only in their compressor appear in ONE run. See `EVIDENCE.txt` run 43, where Pco was
+    /// worth 2.4x on size and 1.2-2.8x on decode depending entirely on how much of the file
+    /// a query touches — a trade that has to be seen per case, not per run.
+    pub encodings: arm3::Encodings,
 }
 
 impl Default for VopcArm {
@@ -105,6 +112,7 @@ impl Default for VopcArm {
             scaled_coords: false,
             curve: crate::morton::CurveKind::Morton,
             cell_level: None,
+            encodings: arm3::encodings(),
         }
     }
 }
@@ -124,9 +132,8 @@ impl VopcArm {
 
     /// The integer-coordinate arm ordered by a Hilbert curve instead of Z-order.
     ///
-    /// Built on `with_scaled_coords` rather than the default so the two curves are compared
-    /// at the representation that is actually worth shipping; comparing them under `f64`
-    /// would measure ALP's reaction to the reordering more than the reordering.
+    /// Built on `with_scaled_coords`, so this is i32+Hilbert. Kept under its original name
+    /// because every measurement before run 44 used it.
     #[must_use]
     pub fn with_hilbert() -> Self {
         Self {
@@ -134,6 +141,26 @@ impl VopcArm {
             name: "4a-hilbert",
             ..Self::with_scaled_coords()
         }
+    }
+
+    /// One cell of the representation x curve x encoding matrix.
+    ///
+    /// Until run 44 the registry held f64+Morton, i32+Morton and i32+Hilbert but NOT
+    /// f64+Hilbert, so "Morton against Hilbert" was only ever asked at one representation
+    /// and the two factors could not be separated. This completes the factorial, which is
+    /// what a decision rule needs: the question is not whether Hilbert helps but whether it
+    /// helps INDEPENDENTLY of how coordinates are stored, and likewise for Pco.
+    ///
+    /// The `name` must be given because the cache and every stored baseline are keyed by
+    /// it — see `measure::build_cached`.
+    #[must_use]
+    pub fn matrix(
+        name: &'static str,
+        scaled_coords: bool,
+        curve: crate::morton::CurveKind,
+        encodings: arm3::Encodings,
+    ) -> Self {
+        Self { name, scaled_coords, curve, encodings, ..Self::default() }
     }
 
     /// The same ordering carrying a full-precision Morton column.
@@ -220,7 +247,7 @@ impl Arm for VopcArm {
         let rt = arm3::runtime()?;
         let mut bytes = ByteBufferMut::empty();
         rt.block_on(async {
-            arm3::write_options(&session)
+            arm3::write_options_with(&session, self.encodings)
                 .write(&mut bytes, array.to_array_stream())
                 .await
         })

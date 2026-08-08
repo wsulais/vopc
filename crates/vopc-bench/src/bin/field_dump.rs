@@ -19,9 +19,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::Context as _;
-use vortex::VortexSessionDefault;
 use vortex::file::OpenOptionsSessionExt;
-use vortex::session::VortexSession;
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
@@ -54,8 +52,10 @@ fn main() -> anyhow::Result<()> {
 
 /// Compressed bytes per top-level field, from the footer's own accounting.
 fn field_sizes(path: &std::path::Path) -> anyhow::Result<BTreeMap<String, u64>> {
-    let session = VortexSession::default();
-    vortex_geo::initialize(&session);
+    // The arm's session, not a bare one: it registers `io.geovortex.point.scaled` as well
+    // as vortex-geo's types, and a file written by an integer-coordinate arm cannot have
+    // its dtype read without it.
+    let session = vopc_bench::arms::vortex::session();
     let bytes = std::fs::read(path)?;
     let file = session.open_options().open_buffer(
         vortex::buffer::Buffer::copy_from(bytes.as_slice()).into_byte_buffer(),
