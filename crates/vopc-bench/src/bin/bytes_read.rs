@@ -174,8 +174,30 @@ fn main() -> anyhow::Result<()> {
     // column is a plain `Struct<x, y, z>` of `i32` under our own extension type, never an
     // ALP column — so the affine pushdown guard cannot apply to it, and whether range
     // predicates actually prune is a question this binary can answer rather than argue.
+    // Also selects a curve, because "Hilbert packs space better" is a claim about how much
+    // a spatial query has to READ, and wall clock cannot separate that from decode cost.
+    // Bytes at the IO boundary can. See `EVIDENCE.txt` run 45.
     let arm = match std::env::var("VOPC_BENCH_ARM").as_deref() {
-        Ok("int") => VopcArm::with_scaled_coords(),
+        Ok("int") | Ok("i32-morton") => VopcArm::with_scaled_coords(),
+        Ok("i32-hilbert") => VopcArm::with_hilbert(),
+        Ok("f64-hilbert") => VopcArm::matrix(
+            "4a-f64-hilbert",
+            false,
+            vopc_bench::morton::CurveKind::Hilbert,
+            vopc_bench::arms::vortex::Encodings::Default,
+        ),
+        Ok("i32-hilbert-pco") => VopcArm::matrix(
+            "4a-hilbert-pco",
+            true,
+            vopc_bench::morton::CurveKind::Hilbert,
+            vopc_bench::arms::vortex::Encodings::Pco,
+        ),
+        Ok("i32-morton-pco") => VopcArm::matrix(
+            "4a-int-pco",
+            true,
+            vopc_bench::morton::CurveKind::Morton,
+            vopc_bench::arms::vortex::Encodings::Pco,
+        ),
         _ => VopcArm::default(),
     };
     let artifact = build_primary(&arm, &inputs)?;

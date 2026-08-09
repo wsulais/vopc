@@ -26,6 +26,7 @@ clauses = [
     "clauses/C-ATTRS.toml",
     "clauses/C-EXTRABYTES.toml",
     "clauses/C-ROUNDTRIP.toml",
+    "clauses/C-PROFILES.toml",
 ]
 
 [[changelog]]

@@ -19,6 +19,7 @@ Bytes descriptor. Without a carrier of its own, this profile is unimplementable.
 ```json
 {
   "version": 1,
+  "encoding_profile": "compact",
   "source": {
     "point_data_record_format": 7,
     "las_version": "1.4",
@@ -43,6 +44,14 @@ Bytes descriptor. Without a carrier of its own, this profile is unimplementable.
    - A reader encountering an unrecognised `version` MUST treat this declaration as
      absent, and MUST then treat the file as carrying no LAS provenance.
 2. The declaration MUST identify the source point data record format and LAS version.
+   - The format is what disambiguates `scan.angle`'s unit and the presence of
+     `flags.overlap` and `scan.channel`, per `C-ATTRS` 1a. A reader that ignores it
+     will read whole degrees as 0.006-degree units.
+2a. The declaration MUST carry `encoding_profile`, one of `fast` or `compact`, per
+   `C-PROFILES` 1.
+   - This is the only field here describing the file rather than its source, and it
+     is carried because the alternative is for a consumer to learn what a file costs
+     to read by reading it.
 3. The declaration MUST carry the per-axis coordinate scale and offset.
    - These are what make `C-ROUNDTRIP` 3's recovery check computable, and what a
      regenerating writer needs to reconstruct the stored integers.
