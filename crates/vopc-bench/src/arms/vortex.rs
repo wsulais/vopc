@@ -541,6 +541,10 @@ impl Arm for VortexArm {
             count_f32(field(&s, "HeightAboveGround"), &mut ctx, in_height_band)?;
         r.verticality_hits =
             count_f32(field(&s, "Verticality"), &mut ctx, |v| v > VERTICALITY_THRESHOLD)?;
+        // A flat format has no level column, so its level-bounded answer and its
+        // full-detail answer are the same number. `has_levels` is what tells a reader
+        // that the first of those is not like-for-like against a levelled arm.
+        r.window_only = r.window_lod;
         r.lod_refine = crate::flat_lod_refine(r.window_lod);
         let (distinct, max) = tree_id_stats(field(&s, "tree_id"), &mut ctx)?;
         r.tree_id_distinct = distinct;
@@ -563,7 +567,9 @@ impl Arm for VortexArm {
         // size of that cost, and the value of the upstream patch.
         let projection = match case {
             QueryCase::FullScan => None,
-            QueryCase::WindowLod | QueryCase::HeightBandZ => Some(get_item("position", root())),
+            QueryCase::WindowLod | QueryCase::WindowOnly | QueryCase::HeightBandZ => {
+                Some(get_item("position", root()))
+            }
             QueryCase::HeightAboveGround => Some(get_item("HeightAboveGround", root())),
             QueryCase::ClassificationGround => Some(get_item("classification", root())),
             QueryCase::Verticality => Some(get_item("Verticality", root())),
@@ -584,11 +590,21 @@ impl Arm for VortexArm {
             // No level column in this arm: file order carries no hierarchy, so a
             // refinement costs the full window at every step. That is the arm's honest
             // answer, and the multiplier says so rather than hiding it.
-            QueryCase::WindowLod | QueryCase::HeightBandZ | QueryCase::LodRefine => {
+            QueryCase::WindowLod
+            | QueryCase::WindowOnly
+            | QueryCase::HeightBandZ
+            | QueryCase::LodRefine => {
+                // `WindowOnly` pushes the window so the scan can prune on it; the others
+                // filter in memory, which is what makes the pair comparable.
+                let pushed = if case == QueryCase::WindowOnly {
+                    Some(window_predicate(artifact, window)?)
+                } else {
+                    None
+                };
                 let hits = Self::scan_fold(
                     artifact,
                     projection,
-                    None,
+                    pushed,
                     0u64,
                     |acc, chunk, ctx| {
                         let ext = chunk.execute::<ExtensionArray>(ctx)?;

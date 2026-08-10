@@ -163,6 +163,7 @@ fn results_by_case(arm: &dyn Arm, artifact: &Artifact, window: Window) -> QueryR
         match case {
             QueryCase::FullScan => r.full_scan = n,
             QueryCase::WindowLod => r.window_lod = n,
+            QueryCase::WindowOnly => r.window_only = n,
             QueryCase::HeightBandZ => r.height_band = n,
             QueryCase::HeightAboveGround => r.height_above_ground = n,
             QueryCase::ClassificationGround => r.classification_ground = n,

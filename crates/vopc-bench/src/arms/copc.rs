@@ -177,6 +177,9 @@ impl Arm for CopcArm {
         }
         r.tree_id_distinct = counts.len() as u64;
         r.tree_id_max_bucket = counts.values().copied().max().unwrap_or(0);
+        // COPC has a hierarchy but no level column of ours, and `window_lod` here is
+        // already the full-detail window, so the two window answers coincide.
+        r.window_only = r.window_lod;
         r.lod_refine = self.query_case(artifact, QueryCase::LodRefine, window, 0)?;
         Ok(r)
     }

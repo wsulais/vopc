@@ -3723,3 +3723,67 @@ NOT YET
     10.2 GB resident, which fits, but the point spill is ~68 GB against 138 GB free and the
     key vector wants sorting at 9 GB. Nothing here says it will not work; nothing here says
     it has.
+
+
+Run 48 — 2026-08-07 — a purely spatial case, and the curve story closed
+-------------------------------------------------------------------------
+
+`QueryCase::WindowOnly`: the same window as `WindowLod` with NO level bound, and the window
+PUSHED into the scan rather than applied in memory. Runs 45 and 46 wanted it — every timed
+case until now either combined the window with a level bound, which selects 0.6% of the file
+on its own and leaves the curve nothing to prune, or did no spatial pruning at all.
+
+It is also the only window case that is like-for-like across every arm, so unlike
+`window_lod` it belongs in `assert_agreement` and is checked there. The gate earned its keep
+immediately: the first run aborted on `0-laz and 2-parquet disagree on window_only: 0 vs
+14970`, because the flat arms answer through `query` and the new field defaulted to zero.
+Every arm now sets it, and for the flat arms it is the same number as `window_lod` since a
+format with no level column cannot bound by one.
+
+    scan-fmt3, 3,000,000 points, warm, ms
+
+        1-copc               777.07      no columnar projection at all
+        0-laz                186.29
+        2-parquet             28.29
+        3-vortex               5.47      5.2x parquet
+        4a-hilbert             3.50      8.1x parquet
+        4a-int-coords          3.53      8.0x parquet
+        4a-f64-hilbert         3.99
+        4a-ordering-only       4.08
+        4a-int-pco             4.58
+        4a-hilbert-pco         4.58
+        4a-pco                 5.29
+        4a-f64-hilbert-pco     5.54
+
+THE CURVE, ON THE CASE BUILT TO SHOW IT
+
+        configuration     morton   hilbert   hilbert is
+        i32                3.528     3.495      0.9% faster
+        f64                4.075     3.986      2.2% faster
+        i32 + Pco          4.576     4.580      0.1% slower
+        f64 + Pco          5.295     5.538      4.6% slower
+
+    HILBERT READS 18.1% FEWER BYTES AND IS BETWEEN 2% FASTER AND 5% SLOWER. On a purely
+    spatial pushed predicate, which is the case its advantage is supposed to appear in.
+
+    This is the answer, and it is not a contradiction. `bytes_read` counts at the IO boundary;
+    this machine serves those bytes from a warm ZFS ARC, where 18% fewer of them is worth
+    about 1%. The saving is real and it is a saving of TRANSFER, not of local time. Against
+    object storage it would be 18% of the bill and the latency; here it is noise, and under
+    Pco the decode cost swamps it entirely.
+
+    So the rule in `C-PROFILES` 8 stands and now has the measurement it was missing: the
+    curve is a deployment question. Choose Hilbert when bytes cross a network, and expect
+    nothing from it on a warm local cache.
+
+WHAT IT ALSO SETTLES
+
+    Run 44 recorded Morton as marginally faster and could not say why. It was measuring
+    `height_band_z` and `full_scan`, neither of which prunes spatially. On the case that does,
+    the two curves are within 2% either way, and the difference between them is bytes rather
+    than time. No claim about curves and query TIME survives this table; the claim about
+    curves and bytes read does.
+
+    And every 4a arm answers a pushed spatial window 5-8x faster than Parquet, 53x faster
+    than LAZ and 220x faster than COPC, which decodes every field of every point because it
+    has no columnar projection.

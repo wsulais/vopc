@@ -301,8 +301,14 @@ impl Arm for VopcArm {
         for i in 0..table.len() {
             // The level column is what turns a viewport read into a prefix: a coarse
             // sample of the window is `level <= k`, not a decimation of everything in it.
-            if levels[i] <= level && window.contains(x[i], y[i]) {
-                r.window_lod += 1;
+            if window.contains(x[i], y[i]) {
+                // Full detail inside the box, which every arm can answer identically and
+                // which `assert_agreement` therefore checks.
+                r.window_only += 1;
+                // The level column is what turns that into a prefix.
+                if levels[i] <= level {
+                    r.window_lod += 1;
+                }
             }
             if z[i] >= HEIGHT_BAND.0 && z[i] <= HEIGHT_BAND.1 {
                 r.height_band += 1;
@@ -392,6 +398,18 @@ impl Arm for VopcArm {
                 artifact,
                 Some(get_item("position", root())),
                 Some(level_filter(level)),
+                window,
+            )?,
+
+            // The same window with no level bound, and the window PUSHED rather than
+            // applied in memory. `WindowLod` pushes only the level bound, which selects
+            // 0.6% of the file on its own and leaves the ordering curve nothing to prune --
+            // run 45 measured the two curves 0.3% apart there against 16-25% of bytes read
+            // on a pushed spatial predicate. This case is what times that.
+            QueryCase::WindowOnly => count_in_window(
+                artifact,
+                Some(get_item("position", root())),
+                Some(arm3::window_predicate(artifact, window)?),
                 window,
             )?,
 

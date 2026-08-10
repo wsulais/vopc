@@ -101,6 +101,10 @@ impl Arm for LazArm {
             }
         }
 
+        // A flat format has no level column, so its level-bounded answer and its
+        // full-detail answer are the same number. `has_levels` is what tells a reader
+        // that the first of those is not like-for-like against a levelled arm.
+        results.window_only = results.window_lod;
         results.lod_refine = crate::flat_lod_refine(results.window_lod);
         results.tree_id_distinct = histogram.len() as u64;
         results.tree_id_max_bucket = histogram.values().copied().max().unwrap_or(0);

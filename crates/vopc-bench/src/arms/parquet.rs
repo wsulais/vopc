@@ -314,6 +314,10 @@ impl Arm for ParquetArm {
                 }
             }
         }
+        // A flat format has no level column, so its level-bounded answer and its
+        // full-detail answer are the same number. `has_levels` is what tells a reader
+        // that the first of those is not like-for-like against a levelled arm.
+        r.window_only = r.window_lod;
         r.lod_refine = crate::flat_lod_refine(r.window_lod);
         r.tree_id_distinct = counts.len() as u64;
         r.tree_id_max_bucket = counts.values().copied().max().unwrap_or(0);
@@ -332,7 +336,9 @@ impl Arm for ParquetArm {
         // every record to answer the same question.
         let paths: &[&str] = match case {
             QueryCase::FullScan => &[],
-            QueryCase::WindowLod => &["position.x", "position.y"],
+            QueryCase::WindowLod | QueryCase::WindowOnly => {
+                &["position.x", "position.y"]
+            }
             QueryCase::HeightBandZ => &["position.z"],
             QueryCase::HeightAboveGround => &["HeightAboveGround"],
             QueryCase::ClassificationGround => &["classification"],
@@ -347,7 +353,10 @@ impl Arm for ParquetArm {
             let batch = batch?;
             match case {
                 QueryCase::FullScan => count += batch.num_rows() as u64,
-                QueryCase::WindowLod => {
+                // A flat format has no level column, so bounding by level is not a thing it
+                // can do -- its answer to both window cases is the full-detail window, and
+                // `has_levels` is how the report says so.
+                QueryCase::WindowLod | QueryCase::WindowOnly => {
                     let pos = struct_col(&batch, "position")?;
                     let (x, y) = (f64_field(pos, 0)?, f64_field(pos, 1)?);
                     count += (0..batch.num_rows())

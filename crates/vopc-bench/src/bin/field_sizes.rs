@@ -78,6 +78,8 @@ fn columns_for(case: QueryCase) -> &'static [&'static str] {
     match case {
         QueryCase::FullScan => &[],
         QueryCase::WindowLod | QueryCase::LodRefine => &["position", "level"],
+        // No level column: this case bounds by the window alone.
+        QueryCase::WindowOnly => &["position"],
         // One axis, not the whole geometry column — reachable only once the layout shreds
         // the extension. `position` is the fallback when it does not; see `read_bytes`.
         QueryCase::HeightBandZ => &["position.z"],

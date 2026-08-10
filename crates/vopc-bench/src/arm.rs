@@ -56,6 +56,11 @@ pub struct QueryResults {
     /// same answer at the deepest level and is the only honest thing a flat format can
     /// say. [`Arm::has_levels`] reports whether the comparison is like-for-like.
     pub window_lod: u64,
+    /// Points inside the window at full detail, with no level bound.
+    ///
+    /// Unlike [`Self::window_lod`] this is the same question for every arm, so it belongs in
+    /// [`assert_agreement`] and is the only window figure that may be compared directly.
+    pub window_only: u64,
     /// Points whose `z` falls in a height band.
     ///
     /// The sharpest test of the extension-column question: `z` is one axis of the
@@ -101,6 +106,18 @@ pub enum QueryCase {
     FullScan,
     /// Spatial window at or below a level-of-detail cut.
     WindowLod,
+    /// The same spatial window with NO level bound: full detail inside the box.
+    ///
+    /// Exists because [`Self::WindowLod`] cannot see the ordering curve. Its level bound
+    /// selects 0.6% of the file on its own, leaving the curve to prune a set that is already
+    /// tiny — run 45 measured the two curves 0.3% apart on it, while a pushed spatial
+    /// predicate separated them by 16-25% of bytes read. This case pushes the WINDOW and
+    /// nothing else, so what it times is spatial pruning.
+    ///
+    /// It is also the only window case that is like-for-like across every arm: `WindowLod`
+    /// asks something a flat format cannot answer, which is why [`Arm::has_levels`] exists.
+    /// Full detail inside a box is the same question for all of them.
+    WindowOnly,
     /// `z` within a height band — one axis of the position column.
     HeightBandZ,
     /// `HeightAboveGround` within the same band — an ordinary attribute column.
@@ -126,10 +143,11 @@ pub enum QueryCase {
 impl QueryCase {
     /// Every case, in report order.
     #[must_use]
-    pub fn all() -> [QueryCase; 8] {
+    pub fn all() -> [QueryCase; 9] {
         [
             QueryCase::FullScan,
             QueryCase::WindowLod,
+            QueryCase::WindowOnly,
             QueryCase::HeightBandZ,
             QueryCase::HeightAboveGround,
             QueryCase::ClassificationGround,
@@ -145,6 +163,7 @@ impl QueryCase {
         match self {
             QueryCase::FullScan => "full_scan",
             QueryCase::WindowLod => "window_lod",
+            QueryCase::WindowOnly => "window_only",
             QueryCase::HeightBandZ => "height_band_z",
             QueryCase::HeightAboveGround => "height_above_ground",
             QueryCase::ClassificationGround => "classification_ground",
@@ -160,6 +179,7 @@ impl QueryCase {
         match self {
             QueryCase::FullScan => r.full_scan,
             QueryCase::WindowLod => r.window_lod,
+            QueryCase::WindowOnly => r.window_only,
             QueryCase::HeightBandZ => r.height_band,
             QueryCase::HeightAboveGround => r.height_above_ground,
             QueryCase::ClassificationGround => r.classification_ground,
@@ -245,6 +265,7 @@ pub fn assert_agreement(
     };
     for (field, a, b) in [
         ("full_scan", r.full_scan, o.full_scan),
+        ("window_only", r.window_only, o.window_only),
         ("height_band", r.height_band, o.height_band),
         ("height_above_ground", r.height_above_ground, o.height_above_ground),
         ("classification_ground", r.classification_ground, o.classification_ground),
@@ -267,6 +288,7 @@ mod tests {
         QueryResults {
             full_scan: 100,
             window_lod: 10,
+            window_only: 12,
             height_band: 40,
             height_above_ground: 35,
             classification_ground: 60,
