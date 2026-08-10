@@ -3646,3 +3646,80 @@ WHAT THIS SETTLES AND WHAT IT DOES NOT
 
     Still missing: a purely spatial query case in the Criterion harness. Every timed case
     either combines the window with a level bound or does no spatial pruning at all.
+
+
+Run 47 — 2026-08-07 — out-of-core VOPC, and a stable sort worth 12%
+---------------------------------------------------------------------
+
+The ordered arms can now be built without holding the points. `crate::ooc` keeps the curve
+key and the assigned level resident — NINE bytes a point — and spills the point data exactly
+once, against the ~143 bytes a point run 39 measured for the in-core path. The ceiling moves
+by about 16x, and what scales is the part that was always small.
+
+WHY IT CAN BE STREAMED
+
+    Level assignment looks irreducibly global: the in-core form keeps two maps keyed by
+    `(level, cell)` and consults them per point. But a cell at level L is a PREFIX of the
+    curve key, so in curve order the prefixes arrive non-decreasing, exactly one node and one
+    sub-cell are live per level, and nothing left behind can be revisited. The maps collapse
+    to arrays indexed by level. `[[RFC-0001:C-ORDER]]` 4 permits the substitution because it
+    constrains the result's properties, not the method.
+
+    Passes: bounds (the curve is fitted to the data, and run 42 found this corpus mislabelling
+    its own header, so a header is not trusted), keys, assign, distribute to
+    `(level, key bucket)` scratch, then emit level-major with a sort inside each bucket.
+
+VALIDATED, NOT ASSERTED
+
+    All eight matrix arms plus the two flat arms were built out of core for scan-fmt3 and the
+    harness's agreement gate then compared every one against the in-core LAZ reference and
+    PASSED. `ingest` separately refuses to finish unless the rows emitted equal the rows read.
+
+    Sizes against the same algorithm in core:
+
+        arm                 in core (curve order)   out of core   difference
+        4a-int-pco                        6.95            6.95        0.0%
+        4a-ordering-only                 13.68           13.72       +0.3%
+
+TWO HYPOTHESES, ONE WRONG AND ONE WORTH 12%
+
+    The first out-of-core build came out 14.5% larger than in core, concentrated in
+    `gps_time` (+31.8%), `scan` (+27.7%) and `color` (+25.7%) while `position` moved only
+    9.8% and `flags` not at all. That pattern is row-order locality, not spilling.
+
+    WRONG HYPOTHESIS: chunk granularity. The emit produced 1953 scratch files and therefore
+    small chunks, so they were coalesced, and level-homogeneous chunks were tried on the
+    theory that a chunk of one level prunes better. Output was BYTE-IDENTICAL both ways. The
+    writer's repartitioner normalises the incoming chunking against the block row cap, so the
+    boundaries a producer chooses do not reach the file at all. Worth knowing, and it means
+    the pruning argument for level-homogeneous chunks cannot be had this way either.
+
+    THE ACTUAL CAUSE: an unstable sort. `LevelAssignment::order` sorts by `(level, key)` with
+    `sort_by_key`, which is STABLE, so rows sharing a curve key keep the order the source gave
+    them — acquisition order. The out-of-core emit used `sort_unstable_by_key` and scrambled
+    it. At 10 bits per axis a 3 M-point tile has many rows per cell, so this mattered:
+
+        4a-int-pco       unstable 7.79 B/pt  ->  stable 6.95 B/pt   -12.1%
+
+    And it explains the field pattern exactly. `gps_time` is monotone in acquisition order
+    (run 41), `color` and `scan` correlate with it, `position` is determined by the key and so
+    barely moves, and `flags` is nearly constant and cannot move. Tie order inside a cell is
+    load-bearing, and nothing in the ordering clauses says so.
+
+WHAT THE STREAMING ALGORITHM ITSELF COSTS
+
+    With the sort fixed, the only remaining difference from the shipped in-core path is
+    input-order against curve-order assignment:
+
+        4a-int-pco         input order 6.80  ->  curve order 6.95   +2.2%
+        4a-ordering-only   input order 13.61 ->  curve order 13.68  +0.5%
+
+    Two percent for a sixteen-fold reduction in resident memory. `VOPC_STREAM_LEVELS` selects
+    the streaming assignment in core, so this stays measurable rather than becoming folklore.
+
+NOT YET
+
+    The 1.13 G-point scanner file has not been run through it. At nine bytes a point that is
+    10.2 GB resident, which fits, but the point spill is ~68 GB against 138 GB free and the
+    key vector wants sorting at 9 GB. Nothing here says it will not work; nothing here says
+    it has.

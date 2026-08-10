@@ -136,6 +136,41 @@ impl LevelAssignment {
         Self { levels, morton }
     }
 
+    /// [`Self::build`], assigning in CURVE order instead of input order.
+    ///
+    /// This is the procedure the out-of-core ingest is obliged to use, because only in curve
+    /// order does the assignment state stay bounded — see [`StreamingLevels`]. Exposed for
+    /// the in-core path so the two can be compared with nothing else changed: without it,
+    /// any difference between an in-core and an out-of-core file is attributable both to the
+    /// algorithm and to the spilling, and neither can be blamed.
+    ///
+    /// `[[RFC-0001:C-ORDER]]` 4 permits either. They are not the same partition.
+    #[must_use]
+    pub fn build_streaming(cols: &Columns, curve: Curve, node_capacity: usize) -> Self {
+        let morton: Vec<u64> = (0..cols.len())
+            .map(|i| curve.encode(cols.x[i], cols.y[i], cols.z[i]))
+            .collect();
+        let mut sorted = morton.clone();
+        sorted.sort_unstable();
+        let mut occ = OccupancyCounter::new(&curve);
+        for k in &sorted {
+            occ.push(&curve, *k);
+        }
+        let occupancy = occ.finish();
+        drop(sorted);
+
+        let mut assigner = StreamingLevels::new(&curve, node_capacity, &occupancy);
+        let mut order: Vec<u32> = (0..morton.len() as u32).collect();
+        // Stable, so the assignment walk visits equal keys in input order, matching what
+        // the in-core builder sees.
+        order.sort_by_key(|i| morton[*i as usize]);
+        let mut levels = vec![0u8; morton.len()];
+        for i in &order {
+            levels[*i as usize] = assigner.assign(&curve, morton[*i as usize]);
+        }
+        Self { levels, morton }
+    }
+
     /// Row indices in `(level, morton)` order.
     #[must_use]
     pub fn order(&self) -> Vec<u32> {

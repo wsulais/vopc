@@ -17,13 +17,13 @@
       "id": "7",
       "subject": "Out-of-core VOPC ingest via curve-key distribution sort",
       "description": "Count pass for grid occupancy and bounds; level assignment from occupancy; partition by curve-key range into budget-sized chunks; distribute pass spilling points per (level, chunk); sort within each partition and emit in (level, chunk) order to the Vortex writer. Must carry CurveKind so Morton and Hilbert are both measurable. Verify against the in-core build on a tile small enough to do both.",
-      "status": "pending",
+      "status": "in_progress",
       "activeForm": "Building out-of-core VOPC ingest",
       "metadata": {},
       "blocks": [],
       "blockedBy": [],
       "createdAt": 1786139266824,
-      "updatedAt": 1786139266824
+      "updatedAt": 1786391684278
     }
   ]
 }

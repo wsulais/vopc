@@ -73,11 +73,8 @@ fn main() -> anyhow::Result<()> {
     let (path, points) = match arm.as_str() {
         "2-parquet" => parquet(&src, &dir, batch_rows)?,
         "3-vortex" => vortex(&src, &dir, batch_rows)?,
-        other => anyhow::bail!(
-            "arm {other} is not available out of core; this binary supports the flat arms \
-             2-parquet and 3-vortex. The VOPC arms need a global ordering, which is a \
-             distribution sort and not yet implemented — see the module docs."
-        ),
+        // The ordered arms, through the curve-key distribution sort in `ooc`.
+        other => vopc(&src, &dir, other)?,
     };
 
     let elapsed = started.elapsed();
@@ -167,6 +164,49 @@ fn vortex(src: &Path, dir: &Path, batch_rows: u64) -> anyhow::Result<(PathBuf, u
     eprintln!();
     let total = producer.join().map_err(|_| anyhow::anyhow!("ingest thread panicked"))??;
     Ok((path, total))
+}
+
+/// One of the ordered arms, out of core.
+///
+/// The arm's own `build` needs every column resident. This holds only the curve key and the
+/// assigned level — nine bytes a point — and spills the points exactly once. See
+/// [`vopc_bench::ooc`].
+fn vopc(src: &Path, dir: &Path, name: &str) -> anyhow::Result<(PathBuf, u64)> {
+    use vopc_bench::arms::vortex::Encodings;
+    use vopc_bench::morton::CurveKind;
+
+    // The matrix, spelled out rather than parsed, so an unknown name is refused instead of
+    // silently becoming the default configuration.
+    let (curve, scaled, enc) = match name {
+        "4a-ordering-only" => (CurveKind::Morton, false, Encodings::Default),
+        "4a-int-coords" => (CurveKind::Morton, true, Encodings::Default),
+        "4a-hilbert" => (CurveKind::Hilbert, true, Encodings::Default),
+        "4a-f64-hilbert" => (CurveKind::Hilbert, false, Encodings::Default),
+        "4a-pco" => (CurveKind::Morton, false, Encodings::Pco),
+        "4a-int-pco" => (CurveKind::Morton, true, Encodings::Pco),
+        "4a-hilbert-pco" => (CurveKind::Hilbert, true, Encodings::Pco),
+        "4a-f64-hilbert-pco" => (CurveKind::Hilbert, false, Encodings::Pco),
+        other => anyhow::bail!(
+            "arm {other} has no out-of-core path. Supported: the flat arms 2-parquet and \
+             3-vortex, and the ordered arms 4a-ordering-only, 4a-int-coords, 4a-hilbert, \
+             4a-f64-hilbert and each of their -pco forms."
+        ),
+    };
+
+    let path = dir.join(format!("{name}.vortex"));
+    let scratch = dir.join(format!(".scratch-{name}"));
+    let out = vopc_bench::ooc::ingest(
+        src,
+        &path,
+        &scratch,
+        curve,
+        vopc_bench::vopc::MATCHED_BITS,
+        vopc_bench::vopc::MATCHED_NODE_CAPACITY,
+        enc,
+        scaled,
+    )?;
+    std::fs::remove_dir_all(&scratch).ok();
+    Ok((path, out.points))
 }
 
 fn progress(done: u64) {

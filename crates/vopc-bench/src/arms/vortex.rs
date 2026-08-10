@@ -666,6 +666,18 @@ pub fn write_stream(
     path: &std::path::Path,
     rx: std::sync::mpsc::Receiver<ArrayRef>,
 ) -> anyhow::Result<()> {
+    write_stream_with(path, rx, encodings())
+}
+
+/// [`write_stream`], with the encoding profile given rather than read from the environment.
+///
+/// # Errors
+/// Propagates IO and encoding failure, or an empty input.
+pub fn write_stream_with(
+    path: &std::path::Path,
+    rx: std::sync::mpsc::Receiver<ArrayRef>,
+    enc: Encodings,
+) -> anyhow::Result<()> {
     let session = session();
     let rt = runtime()?;
     rt.block_on(async {
@@ -681,10 +693,33 @@ pub fn write_stream(
         let file = tokio::fs::File::create(path)
             .await
             .with_context(|| format!("creating {}", path.display()))?;
-        write_options(&session).write(file, stream).await?;
+        write_options_with(&session, enc).write(file, stream).await?;
         anyhow::Ok(())
     })
     .context("writing vortex file")
+}
+
+/// One VOPC chunk: the columns plus the `level` column that makes the ordering readable.
+///
+/// `[[RFC-0001:C-COLUMNS]]` 1 requires `level` to be stored rather than derived, because a
+/// derived value carries no zone statistics and therefore prunes nothing. The Morton column
+/// is optional per (5) and omitted here — the out-of-core path has the key in hand and could
+/// write it, but a chunk-at-a-time writer cannot decide the file-wide width it should use,
+/// and a wrong guess costs real bytes.
+///
+/// # Errors
+/// Propagates array construction failure.
+pub fn table_with_levels(
+    c: &Columns,
+    levels: &[u8],
+    scaled: bool,
+) -> anyhow::Result<ArrayRef> {
+    let level = ::vortex::array::arrays::PrimitiveArray::new(
+        Buffer::copy_from(levels),
+        Validity::NonNullable,
+    )
+    .into_array();
+    table_with(c, Some((level, None)), scaled)
 }
 
 /// An optional column by name; absent columns yield `None` rather than an error, so a

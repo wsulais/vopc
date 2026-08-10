@@ -130,6 +130,33 @@ impl ExtraValues {
         }
     }
 
+    /// Append `other`'s values to this column.
+    ///
+    /// A mismatched variant is ignored rather than coerced: two Extra Bytes columns of the
+    /// same name and different declared type are not the same column, and silently widening
+    /// one into the other would lose the descriptor `[[RFC-0002:C-EXTRABYTES]]` preserves.
+    pub fn append(&mut self, other: &Self) {
+        macro_rules! join {
+            ($v:expr, $variant:ident) => {
+                if let Self::$variant(o) = other {
+                    $v.extend_from_slice(o);
+                }
+            };
+        }
+        match self {
+            Self::U8(v) => join!(v, U8),
+            Self::I8(v) => join!(v, I8),
+            Self::U16(v) => join!(v, U16),
+            Self::I16(v) => join!(v, I16),
+            Self::U32(v) => join!(v, U32),
+            Self::I32(v) => join!(v, I32),
+            Self::U64(v) => join!(v, U64),
+            Self::I64(v) => join!(v, I64),
+            Self::F32(v) => join!(v, F32),
+            Self::F64(v) => join!(v, F64),
+        }
+    }
+
     /// Reorder this column by a permutation of row indices.
     #[must_use]
     pub fn reorder(&self, order: &[u32]) -> Self {

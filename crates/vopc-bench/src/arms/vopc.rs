@@ -196,8 +196,16 @@ impl Arm for VopcArm {
         let zmax = columns.z.iter().copied().fold(f64::NEG_INFINITY, f64::max);
 
         let curve = crate::vopc::fitted_curve_of(bounds, (zmin, zmax), self.bits, self.curve);
-        let mut sorted = LevelAssignment::build(&columns, curve, MATCHED_NODE_CAPACITY)
-            .apply(&columns);
+        // `VOPC_STREAM_LEVELS` assigns in curve order rather than input order — the procedure
+        // the out-of-core ingest must use. Switchable here so the two can be compared with
+        // nothing else changed; it is named in `measure::ENCODING_ENV` so the two do not
+        // share a cache entry.
+        let assignment = if std::env::var("VOPC_STREAM_LEVELS").is_ok_and(|v| v != "0") {
+            LevelAssignment::build_streaming(&columns, curve, MATCHED_NODE_CAPACITY)
+        } else {
+            LevelAssignment::build(&columns, curve, MATCHED_NODE_CAPACITY)
+        };
+        let mut sorted = assignment.apply(&columns);
         if self.duplicate_axes {
             use crate::extra::ExtraValues;
             sorted.columns.extra.push(("ax".into(), ExtraValues::F64(sorted.columns.x.clone())));

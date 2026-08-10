@@ -274,6 +274,50 @@ impl Columns {
         }
     }
 
+    /// Append every column of `other` to this one.
+    ///
+    /// Exists so the out-of-core ingest can coalesce. It emits in `(level, key bucket)`
+    /// order, and handing the writer one chunk per bucket produced ~1500-row chunks that
+    /// compressed 14% worse than the in-core path's contiguous array. Consecutive buckets
+    /// within a level ARE contiguous in curve order, so joining them does not disturb the
+    /// ordering `[[RFC-0001:C-ORDER]]` requires.
+    ///
+    /// Absent columns stay absent: a column empty on both sides stays empty, which is what
+    /// `[[RFC-0002:C-ATTRS]]` 1a requires of a field the source format does not carry.
+    pub fn append(&mut self, other: &Self) {
+        if self.is_empty() {
+            self.transforms = other.transforms;
+            self.source_format = other.source_format;
+        }
+        self.x.extend_from_slice(&other.x);
+        self.y.extend_from_slice(&other.y);
+        self.z.extend_from_slice(&other.z);
+        self.intensity.extend_from_slice(&other.intensity);
+        self.return_number.extend_from_slice(&other.return_number);
+        self.return_count.extend_from_slice(&other.return_count);
+        self.classification.extend_from_slice(&other.classification);
+        self.synthetic.extend_from_slice(&other.synthetic);
+        self.key_point.extend_from_slice(&other.key_point);
+        self.withheld.extend_from_slice(&other.withheld);
+        self.overlap.extend_from_slice(&other.overlap);
+        self.scan_angle.extend_from_slice(&other.scan_angle);
+        self.scan_direction.extend_from_slice(&other.scan_direction);
+        self.edge_of_flight_line.extend_from_slice(&other.edge_of_flight_line);
+        self.scanner_channel.extend_from_slice(&other.scanner_channel);
+        self.user_data.extend_from_slice(&other.user_data);
+        self.point_source_id.extend_from_slice(&other.point_source_id);
+        self.gps_time.extend_from_slice(&other.gps_time);
+        self.red.extend_from_slice(&other.red);
+        self.green.extend_from_slice(&other.green);
+        self.blue.extend_from_slice(&other.blue);
+        for (name, vals) in &other.extra {
+            match self.extra.iter_mut().find(|(n, _)| n == name) {
+                Some((_, mine)) => mine.append(vals),
+                None => self.extra.push((name.clone(), vals.clone())),
+            }
+        }
+    }
+
     /// Decode a LAS or LAZ file into columns.
     ///
     /// # Errors
