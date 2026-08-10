@@ -3583,3 +3583,66 @@ CONSEQUENCES
       after `position.z` for them, because a window in metres is never translated into
       stored counts. That is the open item the 2026-08-07 handoff named, still open, and it
       now blocks measuring the curve at the representation run 44 recommends shipping.
+
+
+Run 46 — 2026-08-07 — integer-coordinate pushdown, and the curve at the shipping representation
+--------------------------------------------------------------------------------------------------
+
+The 2026-08-07 handoff listed integer-coordinate pushdown as an open item and said the error
+message was the specification. It was: a window in metres was being compared to a column of
+counts, and `bytes_read` stopped with "Array dtype i32 does not match lower dtype f64". Run
+45 then hit it as a blocker, because the curve question could be answered at `f64` and not at
+the representation run 44 recommends shipping.
+
+THE FIX
+
+    `arm3::axis_range` translates a bound in metres into stored counts using the transform
+    read from the footer, and `window_predicate` is two of those. For `f64` storage the bound
+    goes down unchanged; for the integer representation it is divided by the scale.
+
+    The translated bound is WIDENED BY ONE COUNT in each direction. `(metres - offset)/scale`
+    is computed in floating point and a bound that rounded inward would silently drop
+    qualifying points, whereas rounding outward admits points the caller's exact recheck
+    removes. The cost of that slack is now measured rather than assumed: the x/y case selects
+    232,660 rows against 232,649 for the `f64` arm, eleven extra rows, 0.005%.
+
+    `ST_Intersects` remains unavailable for the integer arms, and legitimately so:
+    `io.geovortex.point.scaled` is not a native geometry type, so `GeoIntersectsPrune` cannot
+    apply. That is the trade run 20 recorded when the representation was proposed, not a
+    defect — the per-axis min/max the shred already produces is the same box, and the x/y
+    predicate above is how it is reached.
+
+THE CURVE, AT i32, IN BYTES
+
+    b1, i32 coordinates, bytes read at the IO boundary
+
+        case                              morton       hilbert   saves    reads
+        whole file                   252,129,248   243,790,452    3.3%    7924/7924
+        position (all 3 axes)         95,011,948    87,696,924    7.7%    1082/1082
+        position.z only               27,899,132    25,285,340    9.4%     362/362
+        position.z, filtered on z     25,610,824    22,347,380   12.7%     321/310
+        position, filtered on level    1,346,612     1,278,604    5.1%       16/16
+        position, filtered on x and y 13,535,600    11,082,620   18.1%     133/120
+
+    HILBERT READS 18.1% FEWER BYTES ON THE SPATIAL QUERY, in 120 reads against 133. The
+    `f64` measurement in run 45 was 15.9%, so the effect is slightly LARGER at the
+    representation actually worth shipping, and the conclusion is now established at both.
+
+    Note the level row again: 5.1%, against 18.1% for the spatial predicate. A level bound
+    is a prefix of the file in either curve, so the curve has almost nothing to contribute
+    there — which is the mechanism behind run 45's finding that `QueryCase::WindowLod`, being
+    level-dominated, cannot see the curve at all.
+
+WHAT THIS SETTLES AND WHAT IT DOES NOT
+
+    Settled: Hilbert packs space better, by 16-18% of bytes read on a pushed spatial
+    predicate, at both representations, and this is invisible to warm-cache local wall clock
+    by construction.
+
+    NOT settled: whether that is worth anything on the clock anywhere. It is a quarter of the
+    transfer against object storage and approximately nothing against a warm ARC, and this
+    harness measures the second. `C-PROFILES` 8 already says the curve is a deployment
+    question rather than an encoding one, and this is the measurement behind that clause.
+
+    Still missing: a purely spatial query case in the Criterion harness. Every timed case
+    either combines the window with a level bound or does no spatial pruning at all.

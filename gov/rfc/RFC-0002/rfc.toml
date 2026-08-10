@@ -8,12 +8,7 @@ status = "draft"
 phase = "spec"
 owners = ["@wael"]
 created = "2026-08-05"
-tags = [
-    "io-format",
-    "vocabulary",
-    "architecture",
-    "compression",
-]
+tags = ["io-format", "vocabulary", "architecture", "compression"]
 
 [[sections]]
 title = "Summary"
@@ -22,11 +17,11 @@ clauses = ["clauses/C-OVERVIEW.toml"]
 [[sections]]
 title = "Specification"
 clauses = [
-    "clauses/C-PROFILE-DECLARE.toml",
-    "clauses/C-ATTRS.toml",
-    "clauses/C-EXTRABYTES.toml",
-    "clauses/C-ROUNDTRIP.toml",
-    "clauses/C-PROFILES.toml",
+  "clauses/C-PROFILE-DECLARE.toml",
+  "clauses/C-ATTRS.toml",
+  "clauses/C-EXTRABYTES.toml",
+  "clauses/C-ROUNDTRIP.toml",
+  "clauses/C-PROFILES.toml",
 ]
 
 [[changelog]]

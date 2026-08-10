@@ -216,20 +216,20 @@ fn main() -> anyhow::Result<()> {
         (
             "position.z, filtered on z",
             Some(axis("z")),
-            Some(between(axis("z"), HEIGHT_BAND.0, HEIGHT_BAND.1)),
+            Some(arm3::axis_range(&artifact, "z", 2, HEIGHT_BAND.0, HEIGHT_BAND.1)?),
         ),
         (
             "position, filtered on level",
             Some(position()),
             Some(level_at_most(DEFAULT_LEVEL)),
         ),
+        // Translated into stored counts when the column holds integers, so this row is
+        // answerable for every arm rather than only the `f64` ones. See
+        // `arm3::window_predicate`.
         (
             "position, filtered on x and y",
             Some(position()),
-            Some(and(
-                between(axis("x"), window.min_x, window.max_x),
-                between(axis("y"), window.min_y, window.max_y),
-            )),
+            Some(arm3::window_predicate(&artifact, window)?),
         ),
         (
             "position, ST_Intersects(box)",
@@ -242,10 +242,7 @@ fn main() -> anyhow::Result<()> {
         (
             "classification, x/y filter",
             Some(get_item("classification", root())),
-            Some(and(
-                between(axis("x"), window.min_x, window.max_x),
-                between(axis("y"), window.min_y, window.max_y),
-            )),
+            Some(arm3::window_predicate(&artifact, window)?),
         ),
         (
             "classification, ST_Intersects",

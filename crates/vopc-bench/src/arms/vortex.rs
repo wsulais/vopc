@@ -795,6 +795,81 @@ pub fn axis_transform_of(artifact: &Artifact) -> anyhow::Result<Option<[(f64, f6
     }))
 }
 
+/// A pushable predicate selecting `window`, in whichever representation the column stores.
+///
+/// For `f64` storage the window's own metres ARE the stored values and the bound goes down
+/// unchanged. For the integer representation they are not: the column holds counts, and a
+/// bound in metres has to be divided by the scale before anything can be compared to it.
+/// Without that translation a range predicate on an integer-coordinate file cannot be pushed
+/// at all, which is the open item the 2026-08-07 handoff named and which blocked measuring
+/// the ordering curve at the representation run 44 recommends shipping.
+///
+/// The translated bound is WIDENED by one count. `(metres - offset) / scale` is computed in
+/// floating point, and a bound that rounded inward would silently drop qualifying points;
+/// rounding outward can only admit points that an exact recheck then removes. Every caller
+/// rechecks on decoded values, so the pushed predicate only has to be a conservative
+/// superset — which is what makes the slack safe rather than sloppy.
+///
+/// # Errors
+/// Propagates failure to read the file's dtype.
+/// A pushable range predicate on one stored axis, translating metres to counts if needed.
+///
+/// For `f64` storage the bound's metres ARE the stored values. For the integer
+/// representation they are not: the column holds counts, so a bound in metres must be
+/// divided by the scale before anything can be compared to it. Without that translation no
+/// range predicate can be pushed into an integer-coordinate file at all -- the open item the
+/// 2026-08-07 handoff named, which blocked measuring the ordering curve at the
+/// representation run 44 recommends shipping.
+///
+/// The translated bound is WIDENED by one count. `(metres - offset) / scale` is computed in
+/// floating point, and a bound that rounded inward would silently drop qualifying points,
+/// while rounding outward can only admit points an exact recheck then removes. Callers
+/// recheck on decoded values, so the pushed predicate need only be a conservative superset --
+/// which is what makes the slack safe rather than sloppy.
+///
+/// `idx` selects the axis's entry in the coordinate transform: 0 for x, 1 for y, 2 for z.
+///
+/// # Errors
+/// Propagates failure to read the file's dtype.
+pub fn axis_range(
+    artifact: &Artifact,
+    name: &str,
+    idx: usize,
+    lo: f64,
+    hi: f64,
+) -> anyhow::Result<Expression> {
+    use ::vortex::array::expr as E;
+    let axis = E::get_item(name, E::ext_storage(E::get_item("position", E::root())));
+    Ok(match axis_transform_of(artifact)? {
+        // `f64` storage holds metres, so the bound goes down unchanged.
+        None => E::and(
+            E::gt_eq(axis.clone(), E::lit(lo)),
+            E::lt_eq(axis, E::lit(hi)),
+        ),
+        Some(t) => {
+            let (scale, offset) = t[idx];
+            let l = ((lo - offset) / scale).floor() - 1.0;
+            let h = ((hi - offset) / scale).ceil() + 1.0;
+            let clamp = |v: f64| v.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+            E::and(
+                E::gt_eq(axis.clone(), E::lit(clamp(l))),
+                E::lt_eq(axis, E::lit(clamp(h))),
+            )
+        }
+    })
+}
+
+/// A pushable predicate selecting `window`, in whichever representation the column stores.
+///
+/// # Errors
+/// Propagates failure to read the file's dtype.
+pub fn window_predicate(artifact: &Artifact, window: Window) -> anyhow::Result<Expression> {
+    Ok(::vortex::array::expr::and(
+        axis_range(artifact, "x", 0, window.min_x, window.max_x)?,
+        axis_range(artifact, "y", 1, window.min_y, window.max_y)?,
+    ))
+}
+
 pub fn position_axes(
     s: &StructArray,
     ctx: &mut ExecutionCtx,
