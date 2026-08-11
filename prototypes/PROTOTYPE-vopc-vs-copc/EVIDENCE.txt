@@ -3861,3 +3861,69 @@ GAPS, BOTH KNOWN AND BOTH STILL OPEN
     - `height_band_z` is skipped on the survey. `HEIGHT_BAND` is the absolute band
       `(0.5, 1.5)` metres and the survey's z runs 541.60 to 549.90, so it selects nothing.
       Run 45 recorded this; it is still not fixed, and it costs a case on the largest tile.
+
+
+Run 50 — 2026-08-08 — 1.13 billion points, out of core, smaller than the COPC
+--------------------------------------------------------------------------------
+
+The largest block in the corpus, converted end to end.
+
+    source        /tank/pointcloud/source.las
+                  1,133,871,909 points, LAS 1.2 format 3, 38.55 GB uncompressed,
+                  294.7 x 274.4 m at 14,023 points per square metre
+    arm           4a-hilbert-pco  (i32 coordinates, Hilbert curve, Pco encodings)
+    time          669.2 s, 1.69 M points/s
+    PEAK RSS      15,145 MB
+    output        6,231,123,296 bytes = 5.50 B/pt, levels 0..=10, 2,557 scratch files
+
+    Memory was predicted at about 15 GB from 9 bytes a point plus the sort's temporary,
+    and measured 15,145 MB. The in-core path would have needed roughly 160 GB at the rate
+    run 39 measured; this machine has 30.
+
+AND IT IS SMALLER THAN THE COPC OF THE SAME DATA
+
+        source LAS, uncompressed              34.00 B/pt
+        block1.copc.laz                        5.95 B/pt
+        4a-hilbert-pco                         5.50 B/pt      0.92x COPC
+
+    7.6% SMALLER THAN COPC, and 6.2x smaller than the uncompressed source, on a billion-point
+    terrestrial scan carrying live GPS time, intensity and colour. Run 49 found the same on
+    the sparse aerial survey at 0.63x; this is the dense case, and it lands the same way once
+    Pco is on.
+
+    ONE CAVEAT, STATED RATHER THAN BURIED: `block1.copc.laz` is point format 7 where the
+    source is format 3, so the COPC carries a scanner channel and extended classification
+    flags that our file does not \u2014 fields `C-ATTRS` 1a omits for the legacy record. They are
+    constant on this data and compress to nearly nothing, so the comparison is close but is
+    not exactly fidelity-matched, and it flatters us by a small and unmeasured amount.
+
+FIELD BREAKDOWN, and a correction to run 41's emphasis
+
+        position          2.511 B/pt   45.8%
+        intensity         1.605        29.3%
+        color             0.913        16.7%
+        gps_time          0.334         6.1%
+        scan              0.074         1.4%
+        returns           0.025         0.5%
+        level             0.002         0.0%
+        TOTAL             5.477
+
+    GPS TIME IS 6.1% OF THIS FILE. Run 40 measured it at 27.5% of a dense tile and named it
+    the largest single win available; run 41 then attributed its cost to the row ordering and
+    concluded a datetime column would not help. Both were measured WITHOUT Pco. With Pco the
+    column costs 0.334 B/pt even under a curve ordering that scatters acquisition time
+    completely, so the problem run 41 spent its length on is largely dissolved by the
+    compressor rather than by any ordering or type change.
+
+    What survives from run 41 is the mechanism, not the priority: tie order within a cell is
+    still acquisition order and still matters (run 47 measured 12%, and this file was built
+    with the stable sorts that fix it). What does not survive is "gps_time is the largest win
+    available". Under the encodings this project would ship, INTENSITY is now the second
+    largest column at 29.3%, and nothing has been tried on it.
+
+WHAT THIS CLOSES
+
+    Every tile in the corpus has now been built by the out-of-core path or measured against
+    it, from 3 M to 1.13 G points \u2014 a 378-fold range \u2014 with no in-core ceiling encountered.
+    The out-of-core ingest was the last blocker named in the 2026-08-07 handoff's successor
+    list, and it is no longer one.
