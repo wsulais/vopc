@@ -114,33 +114,40 @@ pub fn ingest(
     })?;
     eprintln!("  key pass: {} keys", keys.len());
 
-    // 3. Assign. Occupancy and spread come from the sorted keys, exactly as in core; the
-    //    assignment then walks them in curve order rather than input order.
-    let mut sorted = keys.clone();
-    sorted.sort_unstable();
+    // 3. Assign. ONE permutation, read through for everything needing sorted keys.
+    //
+    // The obvious spelling keeps a sorted COPY of the keys for occupancy and another for the
+    // bucket quantiles. At a billion points that is two nine-gigabyte allocations on top of
+    // the keys themselves — 33 GB against a 30 GB machine. Reading `keys[order[i]]` costs a
+    // random access per key and saves both.
+    //
+    // Sorted STABLY, so the assignment walks equal keys in input order exactly as the
+    // in-core builder does. Run 47 measured that tie order at 12% of the file.
+    let mut order: Vec<u32> = (0..keys.len() as u32).collect();
+    order.sort_by_key(|i| keys[*i as usize]);
+
     let mut occ = OccupancyCounter::new(&curve);
-    for k in &sorted {
-        occ.push(&curve, *k);
+    for i in &order {
+        occ.push(&curve, keys[*i as usize]);
     }
     let occupancy = occ.finish();
 
+    // Levels are assigned in curve order and scattered back to input order, because the
+    // distribute pass reads the source that way.
     let mut assigner = StreamingLevels::new(&curve, node_capacity, &occupancy);
-    // Levels are assigned in curve order, so the walk follows the sorted keys; the result is
-    // scattered back to input order because the distribute pass reads the source that way.
-    let mut order: Vec<u32> = (0..keys.len() as u32).collect();
-    order.sort_unstable_by_key(|i| keys[*i as usize]);
     let mut level = vec![0u8; keys.len()];
     for i in &order {
         level[*i as usize] = assigner.assign(&curve, keys[*i as usize]);
     }
-    drop(sorted);
-    drop(order);
     let max_level = level.iter().copied().max().unwrap_or(0);
     eprintln!("  assign pass: levels 0..={max_level}");
 
     // Bucket boundaries by key quantile, so each bucket holds a comparable number of rows
-    // whatever the data's density does.
-    let bounds_of_bucket = quantiles(&keys, BUCKETS);
+    // whatever the data's density does. Taken from the permutation already in hand.
+    let bounds_of_bucket: Vec<u64> = (0..BUCKETS)
+        .map(|i| keys[order[i * order.len() / BUCKETS] as usize])
+        .collect();
+    drop(order);
     let bucket_of = |k: u64| match bounds_of_bucket.binary_search(&k) {
         Ok(i) => i.min(BUCKETS - 1),
         Err(i) => i.saturating_sub(1).min(BUCKETS - 1),
@@ -189,13 +196,6 @@ pub fn ingest(
     let dest_owned = dest.to_path_buf();
     let writer = std::thread::spawn(move || arm3::write_stream_with(&dest_owned, rx, encodings));
 
-    // Coalesced before it reaches the writer. One chunk per bucket meant ~1500-row chunks
-    // here, which compressed 14% worse than the in-core path's contiguous array; consecutive
-    // buckets within a level are contiguous in curve order, so they can be joined.
-    //
-    // Never across a LEVEL boundary, though. A chunk holding one level can be skipped whole
-    // by a `level <= k` filter, and mixing levels would forfeit exactly the pruning the
-    // ordering exists to enable.
     // Chunks may SPAN levels, and the level column carries the value per row. Forcing
     // level-homogeneous chunks looked better for pruning — a chunk of one level is skipped
     // whole by a `level <= k` filter — but it cost 12% of the file: with eleven levels of
@@ -275,12 +275,6 @@ fn flush(
     Ok(take as u64)
 }
 
-/// Key values splitting the data into `n` roughly equal buckets.
-fn quantiles(keys: &[u64], n: usize) -> Vec<u64> {
-    let mut s = keys.to_vec();
-    s.sort_unstable();
-    (0..n).map(|i| s[i * s.len() / n]).collect()
-}
 
 #[derive(Debug)]
 struct Bounds {
