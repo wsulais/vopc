@@ -3787,3 +3787,77 @@ WHAT IT ALSO SETTLES
     And every 4a arm answers a pushed spatial window 5-8x faster than Parquet, 53x faster
     than LAZ and 220x faster than COPC, which decodes every field of every point because it
     has no columnar projection.
+
+
+Run 49 — 2026-08-07 — the matrix across the whole corpus; two rules qualified
+-------------------------------------------------------------------------------
+
+The representation x curve x encoding matrix, extended from run 44's two tiles to all four:
+a 3 M-point terrestrial scan (format 3), a 17.6 M and a 67.3 M dense extract, and the
+177.8 M-point sparse aerial survey. Peak 23.5 GB, under the 25.5 GB run 39 measured.
+
+    B/pt                scan 3M    b1 17.6M   b3 67.3M   survey 178M
+    f64 mor def           13.61      15.08      13.79        6.21
+    i32 mor def           12.84      14.30      13.19        6.63
+    f64 hil def           13.06      14.71      13.42        6.00
+    i32 hil def           12.17      13.83      12.77        6.39
+    f64 mor PCO            7.32       8.97       7.24        4.10
+    i32 mor PCO            6.80       8.38       6.71        3.75
+    f64 hil PCO            7.32       8.94       7.15        4.06
+    i32 hil PCO            6.79       8.32       6.62        3.72
+
+1. i32 IS NOT ALWAYS SMALLER, AND RUN 44 SAID IT WAS
+
+        i32 against f64, negative = i32 smaller
+          default    -5.7%   -5.2%   -4.4%   +6.7%
+          PCO        -7.1%   -6.6%   -7.2%   -8.5%
+
+    ON THE SPARSE SURVEY UNDER DEFAULT ENCODINGS THE INTEGER REPRESENTATION IS 6.7% LARGER.
+    Every tile run 44 had was dense, and the sign flips on the one that is not. Its extent is
+    2423 x 1151 m at a 0.0001 scale, so a stored count needs about 25 bits where the dense
+    40 m tiles need 19; ALP on the `f64` finds a model that beats the wider integer.
+
+    Under Pco the sign is restored and i32 wins everywhere, by MORE on the survey (-8.5%)
+    than anywhere else. So run 44's rule survives for files this project would actually ship
+    — `compact` implies Pco — and does not survive as stated. Run 40 warned in as many words
+    against assuming a factor measured on dense extracts carries to a real survey, and this is
+    that warning coming true about run 44's own conclusion.
+
+2. AND ON THE SPARSE SURVEY, VOPC IS SMALLER THAN THE COPC IT CAME FROM
+
+        source COPC                          5.89 B/pt
+        4a-hilbert-pco                       3.72 B/pt   0.63x
+        4a-int-pco                           3.75 B/pt   0.64x
+
+    37% SMALLER THAN THE SOURCE, while answering a pushed spatial window in a fraction of the
+    time. Every earlier statement in this file about VOPC costing 1.1x to 2.6x COPC was
+    measured either without Pco or on the pathologically dense extracts, and run 40's finding
+    that the ratio is driven by attribute content rather than density now has its other half:
+    with a numeric codec on a real survey, VOPC is simply smaller.
+
+3. THE CURVE BEHAVES AS RUN 44 SAID
+
+        hilbert against morton    default   PCO
+          survey, f64              -3.4%   -1.0%
+          survey, i32              -3.6%   -0.8%
+
+    Same shape as the dense tiles: a few percent by default, under one percent with Pco.
+
+4. AND Pco COSTS MORE ON THE CLOCK AT SCALE THAN b1 SUGGESTED
+
+        window_only, pco/default, i32 morton
+          b3       1.76x
+          survey   1.49x
+
+    Run 43 measured 1.10-1.29x for the pruned cases on b1 and scan-fmt3. On the two large
+    tiles it is half again as much. The `C-PROFILES` trade is therefore worse at scale than
+    the clause's rationale implies, and the rationale is corrected accordingly.
+
+GAPS, BOTH KNOWN AND BOTH STILL OPEN
+
+    - No COPC baseline on either large tile: three build attempts lose points each time, the
+      copc-rs 0.5.0 defect. The comparison above is against the SOURCE file instead, which is
+      a genuine COPC and arguably the better baseline anyway.
+    - `height_band_z` is skipped on the survey. `HEIGHT_BAND` is the absolute band
+      `(0.5, 1.5)` metres and the survey's z runs 541.60 to 549.90, so it selects nothing.
+      Run 45 recorded this; it is still not fixed, and it costs a case on the largest tile.

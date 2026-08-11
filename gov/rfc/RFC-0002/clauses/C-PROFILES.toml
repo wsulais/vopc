@@ -54,13 +54,17 @@ So the encodings stay unspecified and the TRADE is named.
 The two profiles exist because the trade is real, measured, and does not have a
 single right answer.
 
-Enabling a numeric codec across the corpora made files 1.68x to 1.86x smaller. It
-also made decoding 1.08x to 1.29x slower where the level-major ordering prunes —
-the windowed, level-bounded read this format exists to serve — and 1.8x to 3.4x
-slower where a query touches everything. On one case it moved a file from beating a
-row-group columnar baseline to losing to it. A viewer streaming tiles over a network
-and a batch job scanning a whole survey want opposite answers, and both are
-legitimate; a specification that picked one would be wrong half the time.
+Enabling a numeric codec across the corpora made files 1.5x to 1.9x smaller. It also
+made decoding slower: 1.1x to 1.3x on the smaller tiles where the level-major
+ordering prunes — the windowed, level-bounded read this format exists to serve —
+rising to 1.5x to 1.8x on the largest, and 1.8x to 3.4x wherever a query touches
+everything. On one case it moved a file from beating a row-group columnar baseline to
+losing to it. A viewer streaming tiles over a network and a batch job scanning a whole
+survey want opposite answers, and both are legitimate; a specification that picked one
+would be wrong half the time.
+
+That the penalty GROWS with the file is worth stating plainly, because it was first
+measured on a small tile and quoted as though it were a constant. It is not one.
 
 Item (1) puts the choice in the declaration because the alternative is for a
 consumer to discover it by decoding. Cost predictability is the whole reason a
@@ -73,10 +77,21 @@ claim is falsifiable on any corpus, which is the same standard `C-VERIFY` applie
 the ordering.
 
 Items (7) and (8) are included because both were proposed as profile axes and
-neither survived measurement. The integer representation was expected to trade size
-against decode cost and does not — it wins on both, so making it selectable would
-offer a choice with a wrong answer and a right one. The curve was expected to trade
-size and does not either: under a numeric codec the two curves differ by under 1% in
-bytes. What the curve does change is bytes READ by a spatial query, by 16-25%, which
-is a question about where the file is stored rather than how it is encoded.
+neither survived measurement, though (7) needed a second look.
+
+The integer representation was expected to trade size against decode cost. Under a
+numeric codec it does not: it is smaller on every corpus measured, by 6.6% to 8.5%,
+and faster, so making it selectable would offer a choice with a right answer and a
+wrong one. Under the DEFAULT encodings that is not clean. On a sparse aerial survey
+the integer form came out 6.7% LARGER — a wide extent at a fine scale needs more bits
+per stored count than the floating-point model does — while on every dense tile it was
+4-6% smaller. The exception is recorded rather than smoothed over. It does not reopen
+the axis, because the representation is fixed by `C-ATTRS` rather than by any profile,
+and because the configuration in which it reverses is not one a `compact` writer is in.
+
+The curve was expected to trade size and does not: under a numeric codec the two
+curves differ by under 1% in bytes. What it changes is bytes READ by a spatial query,
+by 16-25%. On a warm local cache that is worth between 2% faster and 5% slower, which
+is to say nothing; the saving is one of transfer, and that is why (8) calls it a
+deployment question.
 """
