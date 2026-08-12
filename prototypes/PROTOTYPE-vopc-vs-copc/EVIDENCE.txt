@@ -3927,3 +3927,66 @@ WHAT THIS CLOSES
     it, from 3 M to 1.13 G points \u2014 a 378-fold range \u2014 with no in-core ceiling encountered.
     The out-of-core ingest was the last blocker named in the 2026-08-07 handoff's successor
     list, and it is no longer one.
+
+
+Run 51 — 2026-08-08 — run 50 corrected: it measured a different file
+----------------------------------------------------------------------
+
+Run 50 was told to convert `/tank/work/zipmnt2/Block_1/Scanner1/20260615104055494.las`,
+found the path empty because the mount was down, substituted
+`/tank/pointcloud/source.las` on the strength of an identical point count, format, extent
+and byte size, and said so. The mount is back and the substitution was NOT equivalent.
+
+    exact size          38,551,645,701 bytes   both
+    point count         1,133,871,909          both
+    header              differ at offset 90 \u2014 File Creation Day of Year, 214 against 169
+    point data          differ at absolute offset 823, which is byte 28 of record 0,
+                        the RED channel of a format 3 record
+
+    first three colours
+      zipmnt    (21504,18944,4608)  (23040,20992,5120)  (24320,22272,6400)
+      source    (   84,   74,  18)  (   90,   82,   20) (   95,   87,   25)
+
+    EXACTLY 256x. The mounted file stores colour scaled across the full 16-bit range as
+    the LAS specification intends; `source.las` holds 8-bit values unscaled in the 16-bit
+    field. Geometry, GPS time and intensity are identical between them.
+
+    The check that caught this was a sampled hash of the two files. The check that MISSED
+    it was comparing the first five records field by field \u2014 x, y, z and gps_time, which
+    match. Colour was not in the comparison, and colour is 17.8% of the output.
+
+THE CORRECTED MEASUREMENT
+
+        arm 4a-hilbert-pco, 1,133,871,909 points, out of core
+
+                              mounted file    source.las
+        output B/pt                  5.57          5.50
+        against COPC 5.95 B/pt       0.936x        0.924x
+        peak RSS                 15,143 MB     15,145 MB
+        colour                    0.988 B/pt    0.913 B/pt
+
+    So VOPC is 6.4% SMALLER THAN THE COPC of the same data, not the 7.6% run 50 reported.
+    The direction and the conclusion hold; the figure was 1.2 points optimistic.
+
+    The 16-bit colour costs 8.2% more than the 8-bit form for the same information, which
+    is the low byte being zero rather than absent \u2014 Pco models the common factor but does
+    not remove the width.
+
+AND THE TIME IN RUN 50 IS NOT COMPARABLE EITHER
+
+        source.las        669 s    1.69 M points/s
+        mounted file    1,712 s    0.66 M points/s
+
+    `zipmnt2` is a FUSE mount over a zip archive, so the pipeline's three read passes each
+    go through a decompressor. That is a property of where the file was, not of the ingest.
+    Quote 669 s for throughput and 1,712 s for nothing at all.
+
+    Peak memory was 15,143 MB against 15,145, which is the reassuring part: the resident
+    footprint is set by the point count and nothing else.
+
+WHAT TO TAKE FROM IT
+
+    A substitution justified by size, point count, format and extent was still the wrong
+    file, and four matching identifiers were not enough to notice. Byte size in particular
+    is worthless as an identity check here: two files differing in every colour value had
+    identical length, because the difference was a multiplier and not a length.
