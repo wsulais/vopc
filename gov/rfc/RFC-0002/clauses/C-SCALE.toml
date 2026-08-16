@@ -1,0 +1,78 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-SCALE"
+title = "Scale conformance"
+kind = "normative"
+status = "active"
+
+[content]
+text = """
+A conforming file and a conforming reader must compose. They currently need not:
+the host's layout is a single flatbuffer parsed whole before any data is read, and
+its parser is verified against a table limit that defaults to 1,000,000. A writer
+staying within every rule in this profile can therefore emit a file that a reader
+staying within every rule rejects, with the file intact and neither party wrong.
+
+Measured: 2,714,867,981 points at the host's default 49,152-row data block is
+55,234 blocks and needs between 1.2 M and 1.3 M tables — about 22.6 per block for
+the thirteen-column schema of `C-ATTRS`. The default admits roughly 44,000 blocks
+of that schema, so the ceiling falls near 2.2 G points and moves with the column
+count. Nothing announces it: the write completes and reports success.
+
+1. A conforming reader MUST open a file containing at least 2^18 (262,144) data
+   blocks.
+   - The limit is a parser configuration and not a property of the data, so a
+     reader raises it rather than declining. In the reference host this is
+     `VORTEX_MAX_LAYOUT_TABLES`, which at the ratio above must be at least
+     6,000,000 to satisfy this clause for a thirteen-column schema, and more for
+     a wider one.
+   - A reader that cannot MUST fail with the required and actual limits named. A
+     reader MUST NOT report a scale refusal as a corrupt file.
+2. A conforming writer MUST record the data block count in the declaration
+   required by `C-PROFILE-DECLARE`.
+   - A reader sizes its parser from this before parsing the layout, which is the
+     only point at which the number is still cheap to act on.
+3. A writer whose configuration would exceed (1) MUST increase its block size to
+   stay within it, or refuse.
+   - Refusing after writing is not refusing. The block and column counts are known
+     before the footer is sealed.
+4. This clause bounds the READER, not the file. A file MUST NOT be rejected for
+   holding more than 2^18 blocks by a reader that can in fact open it.
+
+#### Rationale
+
+The number is anchored on what the format this profile is measured against already
+does with the same data. `block3.copc.laz` carries 2,714,867,981 points in 95,540
+hierarchy entries, about 28,400 points each, and opens without complaint — because
+the COPC 1.0 specification allows the hierarchy to be "arranged in a tree of pages"
+and a reader fetches pages as it descends. Ninety-five thousand nodes against our
+fifty-five thousand blocks, on identical data, and only one of the two formats has
+a ceiling.
+
+So 2^18 is not arbitrary: it is 2.7x the largest hierarchy this corpus's COPC
+actually contains, at a granularity the surrounding ecosystem agrees on — LAZ
+chunks default to 50,000 points, copc-rs caps a node at 16,384, and this corpus's
+own COPC averages 28,400. The 49,152-row block sits inside that range. The block
+size is not the anomaly; the single-blob layout is.
+
+Item (1) prescribes a reader minimum rather than a writer cap because a writer cap
+is a cap on file size, which is the property this profile exists to stop being a
+constraint. Raising a verifier bound costs a larger integer.
+
+Item (3) is what keeps (1) from being unilateral. A reader minimum only composes if
+writers respect it, and a writer that would exceed it has a free remedy — a larger
+block — which it can apply before writing rather than after.
+
+Item (4) exists because (1) is a floor and floors are read as ceilings. A reader
+configured for more is conforming and should use it.
+
+The deeper fix is not here. A layout whose subtree lives in its own segment, loaded
+when descended into, removes the ceiling rather than raising it, and is expressible
+in the host today: layout encodings are an open registry resolved at read time,
+`metadata` is opaque per encoding, and `LayoutChildren` is a trait already
+documented as abstracting over "lazy flatbuffer-based layouts, as well as in-memory
+layout trees". What blocks it is that child resolution is synchronous while a
+segment fetch is not. That is an upstream proposal, and until it exists this clause
+is what makes the two halves compose.
+"""

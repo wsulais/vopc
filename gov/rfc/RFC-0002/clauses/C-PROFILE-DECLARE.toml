@@ -20,6 +20,7 @@ Bytes descriptor. Without a carrier of its own, this profile is unimplementable.
 {
   "version": 1,
   "encoding_profile": "compact",
+  "data_block_count": 55234,
   "source": {
     "point_data_record_format": 7,
     "las_version": "1.4",
@@ -49,6 +50,10 @@ Bytes descriptor. Without a carrier of its own, this profile is unimplementable.
      will read whole degrees as 0.006-degree units.
 2a. The declaration MUST carry `encoding_profile`, one of `fast` or `compact`, per
    `C-PROFILES` 1.
+2b. The declaration MUST carry `data_block_count`, per `C-SCALE` 2.
+   - A reader sizes its layout parser from this BEFORE parsing the layout, which is
+     the only moment the number is still cheap to act on. Discovering it afterwards
+     is discovering it by failing.
    - This is the only field here describing the file rather than its source, and it
      is carried because the alternative is for a consumer to learn what a file costs
      to read by reading it.

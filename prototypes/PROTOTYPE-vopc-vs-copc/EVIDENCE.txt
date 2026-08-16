@@ -4158,3 +4158,69 @@ NOT RE-VERIFIED
     Two corrections in three runs on this one point. The pattern in both was asserting where
     a mechanism lived without reading the code that implements it — run 52 named a call site
     it had not opened, and the call site it named was the wrong one.
+
+
+Run 55 — 2026-08-08 — verified on the original file, and what the spec must prescribe
+----------------------------------------------------------------------------------------
+
+Run 54 left one thing unverified: that raising `VORTEX_MAX_LAYOUT_TABLES` opens the
+2.71 G-point file itself, the artifact having been overwritten before the knob was found.
+Rebuilt at 49,152 rows a block — the configuration that failed — and tested.
+
+    /home/wael/vopc-strider-49k/block3_copc/4a-hilbert-pco.vortex
+    2,714,867,981 points, 15,801,529,440 bytes, 55,234 data blocks
+
+        VORTEX_MAX_LAYOUT_TABLES     result
+        unset (1,000,000)            Flat buffers error: Too many tables.
+        8,000,000                    opens, 5.801 B/pt
+
+    CLOSED. The knob opens the file it was supposed to open.
+
+THE CONSTANT, NARROWED
+
+        1,100,000   too many tables
+        1,200,000   too many tables
+        1,300,000   OPENS
+
+    So this file needs between 1.2 M and 1.3 M tables for 55,234 blocks: ABOUT 22.6 TABLES
+    PER DATA BLOCK for a thirteen-column format 7 schema. The ratio is what a spec can be
+    written against; it scales with column count, not with points.
+
+    At the flatbuffers default of 1,000,000, that schema is capped at roughly 44,000 blocks
+    — 2.2 G points at the 49,152-row default, and proportionally fewer for a wider schema.
+
+WHAT COPC DOES INSTEAD, AND WHY IT NEVER MEETS THIS
+
+    The same data as COPC, from `bin/copc_info`:
+
+        block3.copc.laz   95,540 hierarchy entries, 2,714,867,981 points
+                          ~28,400 points per node
+          level  8   12,893 nodes     436,275,212 points
+          level  9   68,738 nodes   1,986,782,369 points
+          level 10    7,613 nodes      93,242,473 points
+
+    NINETY-FIVE THOUSAND NODES AGAINST OUR FIFTY-FIVE THOUSAND BLOCKS, on identical data,
+    and COPC opens without complaint. The COPC 1.0 specification says why: the hierarchy
+    "MAY be arranged in a tree of pages, but SHALL always consist of at least ONE hierarchy
+    page". A COPC reader fetches pages as it descends. Vortex's layout is one flatbuffer
+    that must be parsed whole before anything is read, so its ceiling is a property of the
+    whole file rather than of the part being read.
+
+    Other anchors for granularity, since the spec has to name one:
+      - LAZ chunk default: 50,000 points (`LASZIP_CHUNK_SIZE_DEFAULT`).
+      - copc-rs node default: 16,384 max, 256 min.
+      - Neither PDAL nor Untwine exposes points-per-node at all.
+      - This corpus's own COPC: ~28,400 points per node.
+    Our 49,152-row block sits inside that range, so the block size is not the anomaly —
+    the single-blob layout is.
+
+THE CONFORMANCE PROBLEM, WHICH IS THE REAL ONE
+
+    A writer within its rights produces a file a reader within its rights rejects. Nothing
+    in either half is wrong and the file is not corrupt. Left unaddressed, "conforming VOPC
+    file" and "conforming VOPC reader" do not compose, which is the one property a format
+    specification exists to provide.
+
+    Addressed in `[[RFC-0002:C-SCALE]]`, which prescribes a reader minimum rather than a
+    writer cap: capping blocks would cap file size, and the limit is a parser configuration
+    that costs nothing to raise.
