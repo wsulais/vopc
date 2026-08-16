@@ -36,6 +36,10 @@
 //!    recompute keys, sort within the bucket and hand the batch to the writer. Level-major
 //!    outside, curve order inside, which is what `C-ORDER` asks for.
 
+use std::fs::File;
+use std::io::BufWriter;
+use std::io::Read as _;
+use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -52,11 +56,19 @@ use crate::vopc::StreamingLevels;
 /// Rows per ingest batch while streaming the source.
 const BATCH_ROWS: u64 = 2_000_000;
 
-/// Key-range buckets per level.
+/// Top bits of the curve key choosing a POINT bucket.
 ///
-/// Sets how much has to be sorted in memory at once during the emit pass: one bucket's worth
-/// of points at the deepest level. It also sets the scratch file count, at levels x buckets.
-const BUCKETS: usize = 256;
+/// Sets how much is sorted in memory at once during emit — one bucket's worth of points at
+/// the deepest level — and the scratch file count, at levels x buckets.
+const POINT_BUCKET_BITS: u32 = 8;
+const BUCKETS: usize = 1 << POINT_BUCKET_BITS;
+
+/// Top bits of the curve key choosing a KEY bucket.
+///
+/// Finer than the point bucketing, because a key bucket is sorted whole in memory and holds
+/// only 8-byte pairs: at 12 bits a 2.7 G-point block averages 660 k pairs, about 5 MB, each.
+const KEY_BUCKET_BITS: u32 = 12;
+const KEY_BUCKETS: usize = 1 << KEY_BUCKET_BITS;
 
 /// Rows to accumulate before handing the writer a chunk.
 ///
@@ -104,54 +116,88 @@ pub fn ingest(
     );
     eprintln!("  bounds pass: {total} points");
 
-    // 2. Keys. Eight bytes a point, and the only thing besides the levels that is resident.
-    let mut keys: Vec<u64> = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
-    Columns::stream_las(source, BATCH_ROWS, |c| {
-        for i in 0..c.len() {
-            keys.push(curve.encode(c.x[i], c.y[i], c.z[i]));
+    // Top bits of the key, which both bucketings cut on. Monotone in the key, so walking
+    // buckets in index order walks the data in curve order.
+    let key_bits = curve.prefix_bits(curve.max_level());
+    let bucket = |k: u64, n: u32| -> usize { (k >> key_bits.saturating_sub(n)) as usize };
+
+    // 2. Keys, SPILLED rather than held.
+    //
+    // Holding them costs 8 bytes a point, and the permutation needed to sort them another 4
+    // — 40 GB on a 2.7 G-point block against a 30 GB machine. Written out as (key, row) pairs
+    // bucketed by the key's top bits they cost 8 bytes a point of scratch, nothing resident,
+    // and each bucket sorts in memory on its own.
+    let key_path = |b: usize| -> PathBuf { scratch.join(format!("k{b}.bin")) };
+    {
+        let mut w: Vec<Option<BufWriter<File>>> = (0..KEY_BUCKETS).map(|_| None).collect();
+        let mut row: u32 = 0;
+        Columns::stream_las(source, BATCH_ROWS, |c| {
+            for i in 0..c.len() {
+                let k = curve.encode(c.x[i], c.y[i], c.z[i]);
+                let b = bucket(k, KEY_BUCKET_BITS).min(KEY_BUCKETS - 1);
+                let f = match &mut w[b] {
+                    Some(f) => f,
+                    slot => slot
+                        .insert(BufWriter::with_capacity(1 << 16, File::create(key_path(b))?)),
+                };
+                // 30 bits at the matched bit depth, so `u32` holds the key.
+                f.write_all(&(k as u32).to_le_bytes())?;
+                f.write_all(&row.to_le_bytes())?;
+                row += 1;
+            }
+            Ok(())
+        })?;
+        for f in w.iter_mut().flatten() {
+            f.flush()?;
         }
-        Ok(())
-    })?;
-    eprintln!("  key pass: {} keys", keys.len());
+    }
+    eprintln!("  key pass: {total} keys spilled to {KEY_BUCKETS} buckets");
 
-    // 3. Assign. ONE permutation, read through for everything needing sorted keys.
-    //
-    // The obvious spelling keeps a sorted COPY of the keys for occupancy and another for the
-    // bucket quantiles. At a billion points that is two nine-gigabyte allocations on top of
-    // the keys themselves — 33 GB against a 30 GB machine. Reading `keys[order[i]]` costs a
-    // random access per key and saves both.
-    //
-    // Sorted STABLY, so the assignment walks equal keys in input order exactly as the
-    // in-core builder does. Run 47 measured that tie order at 12% of the file.
-    let mut order: Vec<u32> = (0..keys.len() as u32).collect();
-    order.sort_by_key(|i| keys[*i as usize]);
+    // One key bucket, sorted. STABLE, so equal keys keep source order — run 47 measured that
+    // tie order at 12% of the file.
+    let load_bucket = |b: usize| -> anyhow::Result<Vec<(u32, u32)>> {
+        let p = key_path(b);
+        if !p.exists() {
+            return Ok(Vec::new());
+        }
+        let mut bytes = Vec::new();
+        File::open(&p)?.read_to_end(&mut bytes)?;
+        let mut pairs: Vec<(u32, u32)> = bytes
+            .chunks_exact(8)
+            .map(|c| {
+                (
+                    u32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                    u32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+                )
+            })
+            .collect();
+        pairs.sort_by_key(|(k, _)| *k);
+        Ok(pairs)
+    };
 
+    // 3. Occupancy, over buckets in key order — which is the data in curve order.
     let mut occ = OccupancyCounter::new(&curve);
-    for i in &order {
-        occ.push(&curve, keys[*i as usize]);
+    for b in 0..KEY_BUCKETS {
+        for (k, _) in load_bucket(b)? {
+            occ.push(&curve, u64::from(k));
+        }
     }
     let occupancy = occ.finish();
 
-    // Levels are assigned in curve order and scattered back to input order, because the
-    // distribute pass reads the source that way.
+    // 4. Assign, in the same order. The level per row is the only resident structure, at a
+    //    byte a point, because the distribute pass reads the source in INPUT order and has
+    //    to look each row's level up.
     let mut assigner = StreamingLevels::new(&curve, node_capacity, &occupancy);
-    let mut level = vec![0u8; keys.len()];
-    for i in &order {
-        level[*i as usize] = assigner.assign(&curve, keys[*i as usize]);
+    let mut level = vec![0u8; usize::try_from(total).unwrap_or(0)];
+    for b in 0..KEY_BUCKETS {
+        for (k, row) in load_bucket(b)? {
+            level[row as usize] = assigner.assign(&curve, u64::from(k));
+        }
+        std::fs::remove_file(key_path(b)).ok();
     }
     let max_level = level.iter().copied().max().unwrap_or(0);
     eprintln!("  assign pass: levels 0..={max_level}");
-
-    // Bucket boundaries by key quantile, so each bucket holds a comparable number of rows
-    // whatever the data's density does. Taken from the permutation already in hand.
-    let bounds_of_bucket: Vec<u64> = (0..BUCKETS)
-        .map(|i| keys[order[i * order.len() / BUCKETS] as usize])
-        .collect();
-    drop(order);
-    let bucket_of = |k: u64| match bounds_of_bucket.binary_search(&k) {
-        Ok(i) => i.min(BUCKETS - 1),
-        Err(i) => i.saturating_sub(1).min(BUCKETS - 1),
-    };
+    let bucket_of = |k: u64| bucket(k, POINT_BUCKET_BITS).min(BUCKETS - 1);
 
     // 4. Distribute: the only pass that writes point data.
     let path_of = |l: u8, bkt: usize| -> PathBuf { scratch.join(format!("l{l}b{bkt}.bin")) };
@@ -164,7 +210,9 @@ pub fn ingest(
         let mut groups: std::collections::HashMap<(u8, usize), Vec<u32>> =
             std::collections::HashMap::new();
         for i in 0..c.len() {
-            let g = (level[row + i], bucket_of(keys[row + i]));
+            // Recomputed rather than remembered: a few shifts against 8 bytes a point held.
+            let k = curve.encode(c.x[i], c.y[i], c.z[i]);
+            let g = (level[row + i], bucket_of(k));
             groups.entry(g).or_default().push(i as u32);
         }
         for (g, idx) in groups {

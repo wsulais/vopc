@@ -95,9 +95,26 @@ impl SpillWriter {
             w.write_all(&s.to_le_bytes())?;
             w.write_all(&o.to_le_bytes())?;
         }
-        put(w, &c.x)?;
-        put(w, &c.y)?;
-        put(w, &c.z)?;
+        // Coordinates go down as the source's own scaled integers wherever the transform
+        // permits, which is 12 bytes a point rather than 24. On a 2.7 G-point block that is
+        // 33 GB of scratch, and scratch is the binding constraint on what can be converted
+        // at all. `raw_axis` refuses unless every value round-trips bit for bit, so this is
+        // a storage choice and not a precision one; anything it refuses falls back to `f64`
+        // and says so in the tag.
+        match (c.raw_axis(0), c.raw_axis(1), c.raw_axis(2)) {
+            (Ok(rx), Ok(ry), Ok(rz)) => {
+                w.write_all(&[1u8])?;
+                put(w, &rx)?;
+                put(w, &ry)?;
+                put(w, &rz)?;
+            }
+            _ => {
+                w.write_all(&[0u8])?;
+                put(w, &c.x)?;
+                put(w, &c.y)?;
+                put(w, &c.z)?;
+            }
+        }
         put(w, &c.intensity)?;
         put(w, &c.return_number)?;
         put(w, &c.return_count)?;
@@ -175,12 +192,31 @@ impl SpillReader {
             r.read_exact(&mut b)?;
             t.1 = f64::from_le_bytes(b);
         }
+        let mut tag = [0u8; 1];
+        r.read_exact(&mut tag)?;
+        let (x, y, z) = if tag[0] == 1 {
+            let raw: [Vec<i32>; 3] = [get(r)?, get(r)?, get(r)?];
+            let decode = |v: &[i32], (s, o): (f64, f64)| -> Vec<f64> {
+                // NOT `mul_add`. `Columns::raw_axis` verifies the round trip with a
+                // separate multiply and add, and a fused one differs in the last bit, so
+                // decoding that way makes a value its own check will later reject.
+                v.iter().map(|r| f64::from(*r) * s + o).collect()
+            };
+            (
+                decode(&raw[0], transforms[0]),
+                decode(&raw[1], transforms[1]),
+                decode(&raw[2], transforms[2]),
+            )
+        } else {
+            (get(r)?, get(r)?, get(r)?)
+        };
+
         let mut c = Columns {
             source_format: fmt[0],
             transforms,
-            x: get(r)?,
-            y: get(r)?,
-            z: get(r)?,
+            x,
+            y,
+            z,
             intensity: get(r)?,
             return_number: get(r)?,
             return_count: get(r)?,
