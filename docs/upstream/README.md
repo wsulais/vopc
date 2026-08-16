@@ -23,6 +23,7 @@ the same three questions before it is worth anyone's time:
 | --- | --- | --- | --- |
 | [extension-struct-shredding.md](extension-struct-shredding.md) | Shred extension columns whose storage is a struct, so geometry columns get per-axis projection | Benchmark arm 4a measured twice — `vortex.geo.point` against three bare `f64` columns | Evidence not yet gathered |
 | [index-metadata-key.md](index-metadata-key.md) | Register a metadata key and payload schema declaring a spatial ordering and level-of-detail index | The benchmark showing the ordering is worth declaring at all | Evidence not yet gathered |
+| [vortex-layout-table-limit.md](vortex-layout-table-limit.md) | Have the writer refuse, or warn, rather than emit a file the reader rejects under its own default verifier limit | Measured: 2.71 G points at the default block size writes 15.8 GB successfully and will not open | Evidence gathered, not proposed |
 
 ## Ground rules
 

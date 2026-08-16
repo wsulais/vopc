@@ -4107,3 +4107,54 @@ METHOD, INCLUDING WHAT THE FIRST ATTEMPT GOT WRONG
     and the vendored copc-rs then sees two `LazVlr` types; the four `[patch.crates-io]`
     entries, because a path dependency does not carry its own; and the run has to start from
     geovortex's devenv shell, since strider's has no libclang for `vortex-io`'s build script.
+
+
+Run 54 — 2026-08-08 — run 52 was wrong about whose fix it is
+---------------------------------------------------------------
+
+Run 52 said the flatbuffers table limit was reached through `vortex_flatbuffers`'
+`read_flatbuffer_bytes`, which calls `root::<T>` with default `VerifierOptions`, and that
+raising it "would need a fifth vendored crate and is the upstream fix". BOTH HALVES ARE
+WRONG.
+
+    The layout flatbuffer — the one with a table per block, and therefore the one that
+    overflows — is not parsed that way. `vortex-layout/src/flatbuffers.rs` parses it with
+    `root_with_opts` against options that already read the environment:
+
+        max_tables: env::var("VORTEX_MAX_LAYOUT_TABLES") ... .unwrap_or(1_000_000)
+
+    So the knob exists, upstream put it there deliberately, and nothing needs vendoring.
+    Anyone hitting this sets `VORTEX_MAX_LAYOUT_TABLES` and moves on.
+
+VERIFIED, on one file with only the variable changed
+
+        VORTEX_MAX_LAYOUT_TABLES     b1, 17.65 M points
+        unset (1,000,000)            opens, 8.302 B/pt
+        100                          Flat buffers error: Too many tables.
+
+    Same binary, same file, same error text as the 2.71 G-point failure. The constant
+    produces this error and curing it cures the error, which is what makes it the mechanism
+    rather than a coincidence.
+
+WHAT IS STILL WORTH SAYING UPSTREAM, AND IT IS NARROWER
+
+    Not "expose the limit" — it is exposed. The remaining complaint is that the WRITER does
+    not know the limit exists. It wrote 15.8 GB over 53 minutes, reported success, and
+    produced a file the reader rejects under its own default configuration. The writer knows
+    its block and column counts before it seals the footer and could say
+    `this file needs VORTEX_MAX_LAYOUT_TABLES >= N` instead of leaving it to be found
+    afterwards.
+
+    Written up as `docs/upstream/vortex-layout-table-limit.md`, proposing the warning rather
+    than a change to the guard, which is a reasonable guard.
+
+NOT RE-VERIFIED
+
+    That raising the variable opens the 2.71 G-point file specifically. That artifact was
+    overwritten by the 131,072-row rebuild before the knob was found, and rebuilding it is
+    53 minutes for a fact the b1 test already establishes the mechanism of. Recorded as
+    unverified rather than assumed, in the note as well as here.
+
+    Two corrections in three runs on this one point. The pattern in both was asserting where
+    a mechanism lived without reading the code that implements it — run 52 named a call site
+    it had not opened, and the call site it named was the wrong one.
