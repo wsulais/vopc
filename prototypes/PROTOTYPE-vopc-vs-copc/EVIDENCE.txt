@@ -3990,3 +3990,56 @@ WHAT TO TAKE FROM IT
     file, and four matching identifiers were not enough to notice. Byte size in particular
     is worthless as an identity check here: two files differing in every colour value had
     identical length, because the difference was a multiplier and not a length.
+
+
+Run 52 — 2026-08-08 — block3 at 2.7 G points, and a file Vortex cannot open
+------------------------------------------------------------------------------
+
+Converting `block3.copc.laz` — the COPC the aramco-mangrove pipeline actually reads, and
+the source Strider's prototype tiles were extracted from — so that a format comparison can
+be done on the data the pipeline uses rather than on an extract of it.
+
+    2,714,867,981 points, LAS 1.4 format 7, 13.76 GB, 540 x 571 m
+    4a-hilbert-pco, out of core, 3186 s, 0.85 M points/s, PEAK RSS 6,511 MB
+    output 15,801,529,440 bytes = 5.82 B/pt
+
+    COPC 5.07 B/pt against VOPC 5.82 B/pt: 1.15x, VOPC LARGER. Consistent with run 49's
+    b3 at 1.13x — b3 is a 40 m extract of this same block — and with run 49's finding that
+    dense terrestrial scan is where VOPC loses on size while the sparse aerial survey
+    (0.63x) and the 1.13 G scan (0.936x) are where it wins.
+
+    The two ooc changes this needed are their own commit: keys spilled to disk rather than
+    held, taking resident memory from 40.7 GB to 6.5, and coordinates spilled as the
+    source's i32 rather than f64, taking scratch from 149 GB to 117.
+
+AND THE RESULT IS UNREADABLE
+
+    Opening it fails before any data is touched:
+
+        Flat buffers error: Too many tables.
+
+    At the 49,152-row block size every other measurement in this file uses, 2.71 G points
+    is 55,234 blocks. The footer flatbuffer describing them exceeds the flatbuffers
+    verifier's default `max_tables` of 1,000,000, and `vortex_flatbuffers`'
+    `read_flatbuffer_bytes` calls `root::<T>` with the default `VerifierOptions`.
+
+        1.13 G points   23,069 blocks   opens
+        2.71 G points   55,234 blocks   does not
+
+    THE WRITER RAISED NOTHING. It wrote 15.8 GB over 53 minutes and reported success, and
+    the file is only discovered to be unopenable when something tries to open it. A writer
+    that can emit a file its own reader rejects, without saying so, is the defect — the
+    table limit itself is a reasonable guard.
+
+    Two mitigations, and they are not equivalent:
+      - LARGER BLOCKS. 131,072 rows gives 20,713 blocks and is under the limit. This is
+        what the measurement now uses. It is also probably the right choice at this scale
+        for other reasons, but it changes pruning granularity, so a file built this way is
+        not directly comparable with the 49,152-row files in runs 44-51.
+      - RAISE THE LIMIT. `VerifierOptions::max_tables` is settable; `vortex-flatbuffers`
+        does not expose it. That would need a fifth vendored crate and is the upstream fix,
+        since the ceiling otherwise lands wherever the block size happens to put it.
+
+    Worth an upstream report either way, and it is a better one than a size regression:
+    a format whose default settings produce unreadable files past ~2 G points has a
+    scale limit nobody documented.
