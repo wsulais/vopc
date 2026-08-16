@@ -4043,3 +4043,67 @@ AND THE RESULT IS UNREADABLE
     Worth an upstream report either way, and it is a better one than a size regression:
     a format whose default settings produce unreadable files past ~2 G points has a
     scale limit nobody documented.
+
+
+Run 53 — 2026-08-08 — VOPC against COPC for Strider's read, and the share that matters
+-----------------------------------------------------------------------------------------
+
+Strider's DataFusion prototype models a COPC source and starts its timings from a raw `f64`
+dump, so the source format is invisible in every number it reports: its s41 head-to-head is
+374.9 s of compute for four tiles with no decode in it at all. A scenario was added there
+(s42) to measure the read itself, against `block3.copc.laz` as it ships and the VOPC of the
+identical 2,714,867,981 points from run 52.
+
+Four tile boxes of 30 m plus the pipeline's hardcoded 1 m margin; 86.45 M points selected.
+
+    serial                          wall s     s / M pts
+    COPC, all fields                 23.42        0.271
+    VOPC, position only               2.72        0.031      8.6x
+    VOPC, position + classification   3.27        0.038      7.2x
+
+    threads    COPC s  scaling    VOPC s  scaling
+          1     23.48    1.00x      2.68    1.00x
+          2     16.33    1.44x      1.69    1.59x
+          4     11.68    2.01x      1.13    2.36x
+
+    COPC cannot answer the narrower projection more cheaply. A LAZ chunk is one
+    arithmetic-coded stream, so every field of every point in a touched node is decoded
+    whether the caller asked for position or for all of it — which is the whole of the
+    7-9x, and the same property that made COPC take 6.07 s to a z-range predicate in run 45.
+
+    Both scale sub-linearly and VOPC slightly better, so the gap widens with cores: 7.2x
+    serial against 10.3x at four threads.
+
+AND THE SHARE, WHICH IS THE POINT
+
+        Strider s41 compute, that implementation   10.411 s / M pts
+        COPC read                                   0.271 s / M pts
+
+    THE READ IS 2.5% OF THAT PIPELINE, and swapping the format saves 2.2% end to end. The
+    7-9x is real and it lands on a term that barely registers, because the mangrove chain is
+    compute-bound by a wide margin — dominated by `cube_close`, which Strider's own s38
+    table puts at 86% and attributes to that implementation rather than to the algorithm.
+
+    So the format is worth changing for a READ-DOMINATED workload — viewer, tile server,
+    crop-and-write — where 7-9x serial and 10x on four threads is the entire job. It is not
+    where this chain's time goes. Quoting the ratio without the share beside it would be
+    the same error as run 44's, in a new place.
+
+METHOD, INCLUDING WHAT THE FIRST ATTEMPT GOT WRONG
+
+    The first run reported VOPC's position+classification read FASTER than its position-only
+    read, and its one-thread threaded run faster than its serial loop. Both are impossible.
+    The reads run one after another over the same boxes, so each was warming the page cache
+    for the next. An untimed warm-up pass per reader fixes it, and the corrected table is
+    the one above; the contaminated one differed by up to 2.2x.
+
+    Point counts differ by 1,596 in 86.45 M, 0.0018%: the translated integer window bound is
+    widened by one count (run 46) and `decode_chunk` counts rows without the exact recheck.
+
+    geovortex is reached from Strider's prototype by PATH and is not vendored there. That
+    crate is gitignored, keeps its own lockfile, and `git status` in strider reports nothing
+    — the dependency cannot reach strider's history or dependency graph. Three things had to
+    be pinned for it to build: `las` at exactly 0.9.5, because 0.9.11 pulls a second `laz`
+    and the vendored copc-rs then sees two `LazVlr` types; the four `[patch.crates-io]`
+    entries, because a path dependency does not carry its own; and the run has to start from
+    geovortex's devenv shell, since strider's has no libclang for `vortex-io`'s build script.
