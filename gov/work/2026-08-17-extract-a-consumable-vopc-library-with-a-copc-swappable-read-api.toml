@@ -1,0 +1,56 @@
+#:schema ../schema/work.schema.json
+
+[govctl]
+id = "WI-2026-08-17-001"
+title = "Extract a consumable vopc library with a COPC-swappable read API"
+status = "active"
+created = "2026-08-17"
+started = "2026-08-17"
+
+[content]
+description = """
+Describe the work to be done.
+What is the goal? What are the acceptance criteria?"""
+notes = [
+    "The columnar surface is delegated to upstream vortex deliberately: a bespoke batch API would duplicate ScanBuilder and hide projection pushdown.",
+    "Do not model the read API on the Arm trait. Arm::query returns benchmark counters (full_scan, verticality_hits, tree_id_distinct), not points, and is a harness concern.",
+    "Coordinates are decimals, not our extension type. Run 56: Decimal32 costs the same as raw i32 to within 0.004% under Pco (440 bytes on 27.5 MB), 1-3% without it, and reaches FoR and Pco because DecimalScheme narrows to the smallest integer and compresses that.",
+    "The scale lives in the dtype; the offset does not and cannot. An arbitrary f64 offset is not an integer number of scale units, so absolute decimal coordinates are unrepresentable. Read the offset from the header C-ROUNDTRIP already preserves.",
+    "Decimals are not GeoArrow-conformant and that is accepted: a consumer converts decimal to f64 at its IO boundary with a cast, where an extension type would require it to know value = raw * scale + offset.",
+    "Pushdown on a decimal column is unmeasured. Run 46 measured integer-coordinate pushdown for i32 only, so verify filters push down before treating the representation as settled.",
+]
+
+[[content.acceptance_criteria]]
+text = "A crates/vopc library exists; vopc-bench depends on it and owns only harness code"
+status = "pending"
+category = "added"
+
+[[content.acceptance_criteria]]
+text = "VopcFile::open exposes info - bounds, point count, level range, CRS, schema"
+status = "pending"
+category = "added"
+
+[[content.acceptance_criteria]]
+text = "The columnar read path is a pre-wired vortex ScanBuilder, not a bespoke batch API; VOPC owns only the bounds and level to predicate translation"
+status = "pending"
+category = "added"
+
+[[content.acceptance_criteria]]
+text = "A point-iterator adapter mirrors copc-rs - points(LodSelection, BoundsSelection) yields the same points as CopcReader over the same source"
+status = "pending"
+category = "added"
+
+[[content.acceptance_criteria]]
+text = "A consumer can depend on crates/vopc without pulling criterion, parquet or copc-rs"
+status = "pending"
+category = "changed"
+
+[[content.acceptance_criteria]]
+text = "Coordinates are Decimal(9|18, s) chosen by observed raw range, not io.geovortex.point.scaled; the header offset is read from the preserved LAS header"
+status = "pending"
+category = "changed"
+
+[[content.acceptance_criteria]]
+text = "No consumer needs to register a custom Arrow extension type to open or convert a VOPC file"
+status = "pending"
+category = "removed"

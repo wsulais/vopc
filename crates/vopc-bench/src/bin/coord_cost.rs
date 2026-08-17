@@ -37,6 +37,8 @@ use vortex::array::stream::ArrayStreamExt;
 use vortex::array::validity::Validity;
 use vortex::buffer::Buffer;
 use vortex::buffer::ByteBufferMut;
+use vortex::array::arrays::DecimalArray;
+use vortex::array::dtype::DecimalDType;
 use vortex_geo::extension::GeoMetadata;
 use vortex_geo::extension::Point;
 
@@ -88,6 +90,24 @@ enum Repr {
     /// right this must fail for the same reason `CentredF64` failed, and the proposal is
     /// wrong.
     MinCentredF64,
+    /// LAS's raw integers as `Decimal(9, s)` — 32-bit physical, scale from the header.
+    ///
+    /// Logically identical to `ScaledI32` plus the scale, but a standard Arrow type rather
+    /// than an extension only we understand, so a consumer needs to register nothing and the
+    /// Arrow bridge carries it. The header *offset* has no home in a decimal, so this arm is
+    /// only usable where a sibling carries it, exactly as `ScaledI32` needs one today.
+    ///
+    /// Precision 9 is the ceiling for 32-bit decimals, against LAS's full 10-digit `i32`
+    /// range, so this refuses rather than truncating when a tile does not fit.
+    DecimalRel32,
+    /// Absolute coordinates as `Decimal(18, s)` — the offset folded into the value.
+    ///
+    /// The interesting arm: no offset field, no extension, nothing for a consumer to
+    /// register, and the shift left to the compressor. `DecimalScheme` narrows a decimal to
+    /// its smallest integer type and hands it to the ordinary integer schemes, so
+    /// frame-of-reference is expected to recover what the header offset was doing by hand.
+    /// Whether it lands at `struct<i32>` parity is the question this arm exists to answer.
+    DecimalAbs64,
 }
 
 impl Repr {
@@ -100,8 +120,24 @@ impl Repr {
             Repr::RawAsF64 => "geo<f64> raw-ints",
             Repr::RawAsI64 => "affine-ALP proxy",
             Repr::MinCentredF64 => "geo<f64> min-centred",
+            Repr::DecimalRel32 => "struct<decimal32> rel",
+            Repr::DecimalAbs64 => "struct<decimal64> abs",
         }
     }
+}
+
+/// The decimal scale for a LAS header scale, refusing anything but a power of ten.
+///
+/// A decimal's scale is an exponent, so `0.001` is scale 3 and `0.0025` has no
+/// representation. LAS permits the latter; this arm declines to measure it rather than
+/// silently rounding the coordinates.
+fn decimal_scale(las_scale: f64) -> anyhow::Result<i8> {
+    for s in 0i8..=18 {
+        if (10f64.powi(-i32::from(s)) - las_scale).abs() <= las_scale * 1e-12 {
+            return Ok(s);
+        }
+    }
+    anyhow::bail!("LAS scale {las_scale} is not a power of ten; no decimal scale represents it")
 }
 
 /// `values` with `offset` subtracted, refusing unless adding it back is bit-exact.
@@ -175,6 +211,59 @@ fn position(c: &Columns, repr: Repr) -> anyhow::Result<ArrayRef> {
             };
             StructArray::from_fields([("x", i(0)?), ("y", i(1)?), ("z", i(2)?)].as_slice())?
                 .into_array()
+        }
+        Repr::DecimalRel32 => {
+            let axis = |i: usize| -> anyhow::Result<ArrayRef> {
+                let scale = decimal_scale(c.transforms[i].0)?;
+                let raw = c.raw_axis(i)?;
+                // Decimal32 tops out at 9 digits; LAS permits 10.
+                let limit = 10i64.pow(9) - 1;
+                if let Some(bad) = raw.iter().find(|v| i64::from(**v).abs() > limit) {
+                    anyhow::bail!(
+                        "axis {i}: raw {bad} exceeds Decimal32's 9-digit precision"
+                    );
+                }
+                Ok(DecimalArray::new(
+                    Buffer::copy_from(&raw),
+                    DecimalDType::try_new(9, scale)?,
+                    Validity::NonNullable,
+                )
+                .into_array())
+            };
+            StructArray::from_fields(
+                [("x", axis(0)?), ("y", axis(1)?), ("z", axis(2)?)].as_slice(),
+            )?
+            .into_array()
+        }
+        Repr::DecimalAbs64 => {
+            let axis = |i: usize| -> anyhow::Result<ArrayRef> {
+                let (scale_f, offset) = c.transforms[i];
+                let scale = decimal_scale(scale_f)?;
+                // unscaled = raw + offset * 10^scale, so the value is absolute and the
+                // decimal needs no offset of its own.
+                let shift = offset * 10f64.powi(i32::from(scale));
+                anyhow::ensure!(
+                    shift.abs() < 9e15 && (shift.round() - shift).abs() < 1e-6,
+                    "axis {i}: offset {offset} at scale {scale} is not an exact integer \
+                     number of scale units ({shift})"
+                );
+                let shift = shift.round() as i64;
+                let unscaled: Vec<i64> = c
+                    .raw_axis(i)?
+                    .into_iter()
+                    .map(|raw| i64::from(raw) + shift)
+                    .collect();
+                Ok(DecimalArray::new(
+                    Buffer::copy_from(&unscaled),
+                    DecimalDType::try_new(18, scale)?,
+                    Validity::NonNullable,
+                )
+                .into_array())
+            };
+            StructArray::from_fields(
+                [("x", axis(0)?), ("y", axis(1)?), ("z", axis(2)?)].as_slice(),
+            )?
+            .into_array()
         }
         _ => StructArray::from_fields(
             [
@@ -250,10 +339,25 @@ fn main() -> anyhow::Result<()> {
         Repr::RawAsF64,
         Repr::RawAsI64,
         Repr::ScaledI32,
+        Repr::DecimalRel32,
+        Repr::DecimalAbs64,
     ] {
-        let u = write(position(&file_order, repr)?, dir.path(), "u")?;
-        let m = write(position(&morton, repr)?, dir.path(), "m")?;
-        let h = write(position(&hilbert, repr)?, dir.path(), "h")?;
+        // A representation that cannot hold this tile exactly reports why and yields the
+        // sweep to the others, rather than taking the whole run down with it.
+        let built = (|| -> anyhow::Result<(u64, u64, u64)> {
+            Ok((
+                write(position(&file_order, repr)?, dir.path(), "u")?,
+                write(position(&morton, repr)?, dir.path(), "m")?,
+                write(position(&hilbert, repr)?, dir.path(), "h")?,
+            ))
+        })();
+        let (u, m, h) = match built {
+            Ok(sizes) => sizes,
+            Err(e) => {
+                println!("{:<16} declined: {e}", repr.label());
+                continue;
+            }
+        };
         println!(
             "{:<16} {u:>13} {:>7.2} {m:>13} {:>7.2} {h:>13} {:>7.2} {:>8.1}%",
             repr.label(),

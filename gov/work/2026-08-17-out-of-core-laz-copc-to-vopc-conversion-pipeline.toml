@@ -1,0 +1,33 @@
+#:schema ../schema/work.schema.json
+
+[govctl]
+id = "WI-2026-08-17-002"
+title = "Out-of-core LAZ/COPC to VOPC conversion pipeline"
+status = "queue"
+created = "2026-08-17"
+
+[content]
+description = """
+Describe the work to be done.
+What is the goal? What are the acceptance criteria?"""
+notes = ["Bounded memory may not be achievable on vortex 0.83: writing 2.71 G points peaked at 21.8 GB RSS, growing with rows written rather than with the working set. Paging is not the cause (+5% on an A/B). Expect this to need work below us or a spill strategy."]
+
+[[content.acceptance_criteria]]
+text = "vopc convert turns a LAZ or COPC source into VOPC from the command line, with progress"
+status = "pending"
+category = "added"
+
+[[content.acceptance_criteria]]
+text = "Conversion peak memory is a function of the working set, not the point count, and a test asserts it"
+status = "pending"
+category = "added"
+
+[[content.acceptance_criteria]]
+text = "vopc verify regenerates the source LAS and compares it, satisfying RFC-0002 C-ROUNDTRIP"
+status = "pending"
+category = "added"
+
+[[content.acceptance_criteria]]
+text = "An interrupted conversion resumes without restarting from the first point"
+status = "pending"
+category = "added"
