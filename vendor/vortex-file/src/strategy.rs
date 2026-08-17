@@ -53,8 +53,8 @@ use vortex_layout::layouts::dict::writer::DictStrategy;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_layout::layouts::list::writer::ListLayoutStrategy;
 use vortex_layout::layouts::repartition::RepartitionStrategy;
-use vortex_layout::layouts::struct_::StructStrategy;
 use vortex_layout::layouts::repartition::RepartitionWriterOptions;
+use vortex_layout::layouts::struct_::StructStrategy;
 use vortex_layout::layouts::table::TableStrategy;
 use vortex_layout::layouts::table::use_experimental_list_layout;
 use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
@@ -168,6 +168,8 @@ pub struct WriteStrategyBuilder {
     use_list_layout: bool,
     /// GEOVORTEX PATCH: maximum rows per data block, or `None` for byte-only sizing.
     data_block_row_maximum: Option<usize>,
+    /// GEOVORTEX PATCH: chunks per layout page, or `None` to keep chunks inline.
+    page_size: Option<usize>,
 }
 
 impl Default for WriteStrategyBuilder {
@@ -187,6 +189,9 @@ impl Default for WriteStrategyBuilder {
             // globally would change every narrow column's segmentation too. Callers that
             // care about pruning granularity opt in.
             data_block_row_maximum: None,
+            // Off by default: paging changes the on-disk layout tree, and a reader without the
+            // paged encoding cannot descend into a page.
+            page_size: None,
         }
     }
 }
@@ -222,6 +227,20 @@ impl WriteStrategyBuilder {
     /// GEOVORTEX PATCH.
     pub fn with_data_block_row_maximum(mut self, rows: Option<usize>) -> Self {
         self.data_block_row_maximum = rows;
+        self
+    }
+
+    /// Group each chunked layout's children into pages of at most `page_size` chunks, each
+    /// serialized into its own segment.
+    ///
+    /// A layout is a single recursive flatbuffer verified against a table limit, so a file with
+    /// enough chunks becomes one its own reader rejects. Paging bounds the tables in every
+    /// flatbuffer to roughly `page_size`, at the cost of one extra segment read per page touched
+    /// and of coarser scan splits. Zero, or `None`, keeps chunks inline.
+    ///
+    /// GEOVORTEX PATCH.
+    pub fn with_page_size(mut self, page_size: usize) -> Self {
+        self.page_size = Some(page_size);
         self
     }
 
@@ -300,7 +319,9 @@ impl WriteStrategyBuilder {
         };
 
         // 7. for each chunk create a flat layout
-        let chunked = ChunkedLayoutStrategy::new(Arc::clone(&flat));
+        let chunked = ChunkedLayoutStrategy::new(Arc::clone(&flat))
+            // GEOVORTEX PATCH (hierarchical pages).
+            .with_page_size(self.page_size.unwrap_or(0));
         // 6. buffer chunks so they end up with closer segment ids physically
         let buffered = BufferedStrategy::new(chunked, 2 * ONE_MEG); // 2MB
 

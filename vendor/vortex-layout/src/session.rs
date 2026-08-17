@@ -14,6 +14,7 @@ use crate::layouts::chunked::Chunked;
 use crate::layouts::dict::Dict;
 use crate::layouts::flat::Flat;
 use crate::layouts::list::List;
+use crate::layouts::paged::Paged;
 use crate::layouts::struct_::Struct;
 use crate::layouts::zoned::LegacyStats;
 use crate::layouts::zoned::Zoned;
@@ -57,6 +58,7 @@ impl Default for LayoutSession {
         layouts.register(LegacyStats.id(), &LegacyStats as &dyn LayoutEncoding);
         layouts.register(Dict.id(), &Dict as &dyn LayoutEncoding);
         layouts.register(List.id(), &List as &dyn LayoutEncoding);
+        layouts.register(Paged.id(), &Paged as &dyn LayoutEncoding);
 
         Self { registry: layouts }
     }
