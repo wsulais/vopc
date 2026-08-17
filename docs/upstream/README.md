@@ -24,6 +24,10 @@ the same three questions before it is worth anyone's time:
 | [extension-struct-shredding.md](extension-struct-shredding.md) | Shred extension columns whose storage is a struct, so geometry columns get per-axis projection | Benchmark arm 4a measured twice — `vortex.geo.point` against three bare `f64` columns | Evidence not yet gathered |
 | [index-metadata-key.md](index-metadata-key.md) | Register a metadata key and payload schema declaring a spatial ordering and level-of-detail index | The benchmark showing the ordering is worth declaring at all | Evidence not yet gathered |
 | [vortex-layout-table-limit.md](vortex-layout-table-limit.md) | Have the writer refuse, or warn, rather than emit a file the reader rejects under its own default verifier limit | Measured: 2.71 G points at the default block size writes 15.8 GB successfully and will not open | Evidence gathered, not proposed |
+| [vortex-layout-hierarchical-pages.md](vortex-layout-hierarchical-pages.md) | A `vortex.paged` layout holding its subtree in a segment, so the verifier's table limit applies per page rather than per file | Measured: 1,215,246 tables against a 1,000,000 limit on the real file; 252x fewer in the paged sweep, splits unchanged | Implemented and measured; two questions open |
+| [copc-rs-hierarchy-paging.md](copc-rs-hierarchy-paging.md) | `copc-rs` reads multi-page hierarchies from the wrong offsets, so every query on a real-world COPC silently returns zero points | Patched and verified against a multi-page COPC | Ready to send |
+| [geoarrow-integer-coordinates.md](geoarrow-integer-coordinates.md) | Allow integer coordinate storage with a declared transform, rather than GeoArrow's `f64` mandate | Measured: 2.7-3x on the position column of real survey data | Measured; the corpus decision it implies is still open |
+| [alp-affine-model.md](alp-affine-model.md) | Give ALP an affine model, so `integer * scale + offset` columns stop compressing as raw doubles | Measured: 5.2x-6.0x smaller on affected columns, byte-identical elsewhere | Implemented and measured; one pushdown regression to finish |
 
 ## Ground rules
 
@@ -41,17 +45,5 @@ the same three questions before it is worth anyone's time:
   assumption about upstream that turned out to be false.
 - **Send the measurement, not the adjective.** These proposals are competing for
   maintainer attention against people who have profiled their changes.
-
-- [copc-rs reads multi-page hierarchies from the wrong offsets](copc-rs-hierarchy-paging.md)
-  — every query on a real-world COPC returns zero points, silently. Patched, verified,
-  ready to send.
-
-- [Allow integer coordinate storage with a declared transform](geoarrow-integer-coordinates.md)
-  — GeoArrow's `f64` coordinate mandate costs 2.7-3x on the position column of real survey
-  data. Measured; the corpus decision it implies is still open.
-
-- [Give ALP an affine model](alp-affine-model.md)
-  — ALP models `k * 10^(f-e)` with no offset, so a column produced as `integer * scale +
-  offset` compresses as raw doubles. Adding a base and a one-bit ulp correction makes those
-  columns 5.2x-6.0x smaller and leaves every other column byte-identical. Implemented,
-  measured, ready to send.
+- **Keep the status table above complete.** Every `*.md` in this directory gets a row. It
+  went stale once, with three of seven candidates listed only as prose below it.
