@@ -291,6 +291,8 @@ const ENCODING_ENV: &[&str] = &[
     "VOPC_BENCH_COPC_ALLOW_LOSS",
     "VOPC_COMPACT",
     "VOPC_STREAM_LEVELS",
+    "VOPC_PAGE_SIZE",
+    "VOPC_ROW_BLOCK",
 ];
 
 /// What an artifact on disk was built from. Any difference means rebuild.

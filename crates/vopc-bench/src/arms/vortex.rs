@@ -304,6 +304,35 @@ pub fn block_row_cap() -> Option<usize> {
         .map(|v| v.parse::<usize>().expect("VOPC_BLOCK_ROWS must be a row count"))
 }
 
+/// Rows per repartition block and zone, from `VOPC_ROW_BLOCK`.
+///
+/// Distinct from [`block_row_cap`], and the distinction matters: `VOPC_BLOCK_ROWS` caps a data
+/// block's rows, but the coalescing stage still rounds to a multiple of the *row block size*, so
+/// a cap below that size is rounded straight back up. Asking for 2,048-row blocks with only
+/// `VOPC_BLOCK_ROWS=2048` silently yields 8,192, which is 0.83.0's default row block.
+#[must_use]
+pub fn row_block_size() -> Option<usize> {
+    std::env::var("VOPC_ROW_BLOCK")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(|v| v.parse::<usize>().expect("VOPC_ROW_BLOCK must be a row count"))
+}
+
+/// Chunks per layout page, from `VOPC_PAGE_SIZE`.
+///
+/// Unset leaves chunks inline, which is 0.83.0's behaviour. A layout is one recursive flatbuffer
+/// verified against a table limit, so past roughly 2.2 G points at this profile's 13 columns the
+/// writer emits a file its own reader rejects; paging bounds the tables in every flatbuffer.
+/// Named in [`crate::measure`]'s encoding environment, so a paged artifact does not collide with
+/// an inline one in the cache.
+#[must_use]
+pub fn page_size() -> Option<usize> {
+    std::env::var("VOPC_PAGE_SIZE")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(|v| v.parse::<usize>().expect("VOPC_PAGE_SIZE must be a chunk count"))
+}
+
 /// Which extra encoding schemes to offer the compressor.
 ///
 /// `with_compact` adds Zstd for strings and binary AND Pco for integers and floats, and its
@@ -364,13 +393,26 @@ pub fn write_options_with(
         .ok()
         .map(|v| v.parse::<u64>().expect("VOPC_BLOCK_TARGET must be a byte count"));
     let rows = block_row_cap();
-    if target.is_none() && rows.is_none() && enc == Encodings::Default {
+    let pages = page_size();
+    let row_block = row_block_size();
+    if target.is_none()
+        && rows.is_none()
+        && pages.is_none()
+        && row_block.is_none()
+        && enc == Encodings::Default
+    {
         return opts;
     }
     let mut builder = vortex::file::WriteStrategyBuilder::default()
         .with_data_block_row_maximum(rows);
     if let Some(bytes) = target {
         builder = builder.with_data_block_target_bytes(Some(bytes));
+    }
+    if let Some(page_size) = pages {
+        builder = builder.with_page_size(page_size);
+    }
+    if let Some(rows) = row_block {
+        builder = builder.with_row_block_size(rows);
     }
     let base = ::vortex::compressor::BtrBlocksCompressorBuilder::default;
     match enc {
