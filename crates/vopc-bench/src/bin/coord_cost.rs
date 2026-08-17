@@ -108,6 +108,14 @@ enum Repr {
     /// frame-of-reference is expected to recover what the header offset was doing by hand.
     /// Whether it lands at `struct<i32>` parity is the question this arm exists to answer.
     DecimalAbs64,
+    /// The same raw integers as `Decimal(18, s)` — 64-bit physical, everything else equal.
+    ///
+    /// Isolates declared width from everything else, because `DecimalScheme` narrows a
+    /// decimal to its smallest integer type before compressing it. If narrowing is doing the
+    /// work then this costs what `DecimalRel32` costs, the declared precision is a logical
+    /// detail, and a writer needs no adaptive width selection: declare the width that always
+    /// fits and let the compressor narrow.
+    DecimalRel64,
 }
 
 impl Repr {
@@ -122,6 +130,7 @@ impl Repr {
             Repr::MinCentredF64 => "geo<f64> min-centred",
             Repr::DecimalRel32 => "struct<decimal32> rel",
             Repr::DecimalAbs64 => "struct<decimal64> abs",
+            Repr::DecimalRel64 => "struct<decimal64> rel",
         }
     }
 }
@@ -226,6 +235,22 @@ fn position(c: &Columns, repr: Repr) -> anyhow::Result<ArrayRef> {
                 Ok(DecimalArray::new(
                     Buffer::copy_from(&raw),
                     DecimalDType::try_new(9, scale)?,
+                    Validity::NonNullable,
+                )
+                .into_array())
+            };
+            StructArray::from_fields(
+                [("x", axis(0)?), ("y", axis(1)?), ("z", axis(2)?)].as_slice(),
+            )?
+            .into_array()
+        }
+        Repr::DecimalRel64 => {
+            let axis = |i: usize| -> anyhow::Result<ArrayRef> {
+                let scale = decimal_scale(c.transforms[i].0)?;
+                let raw: Vec<i64> = c.raw_axis(i)?.into_iter().map(i64::from).collect();
+                Ok(DecimalArray::new(
+                    Buffer::copy_from(&raw),
+                    DecimalDType::try_new(18, scale)?,
                     Validity::NonNullable,
                 )
                 .into_array())
@@ -340,6 +365,7 @@ fn main() -> anyhow::Result<()> {
         Repr::RawAsI64,
         Repr::ScaledI32,
         Repr::DecimalRel32,
+        Repr::DecimalRel64,
         Repr::DecimalAbs64,
     ] {
         // A representation that cannot hold this tile exactly reports why and yields the

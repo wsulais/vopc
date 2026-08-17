@@ -18,6 +18,8 @@ notes = [
     "The scale lives in the dtype; the offset does not and cannot. An arbitrary f64 offset is not an integer number of scale units, so absolute decimal coordinates are unrepresentable. Read the offset from the header C-ROUNDTRIP already preserves.",
     "Decimals are not GeoArrow-conformant and that is accepted: a consumer converts decimal to f64 at its IO boundary with a cast, where an extension type would require it to know value = raw * scale + offset.",
     "Pushdown on a decimal column is unmeasured. Run 46 measured integer-coordinate pushdown for i32 only, so verify filters push down before treating the representation as settled.",
+    "Declare Decimal(18, s) always; do not select a width from the observed range. Run 57: the wider declaration is 0.2-3.4% SMALLER in all six pairings, and narrowing happens inside compression on the values, where a writer cannot help. 18 also clears LAS ten-digit raw values that Decimal32 cannot hold.",
+    "Losslessness is checked, not assumed: a_decimal_position_column_round_trips_bit_for_bit asserts the unscaled integers, the scale, and raw*scale+offset against the source f64 bit-for-bit, under both default and Pco encodings.",
 ]
 
 [[content.acceptance_criteria]]
@@ -46,11 +48,11 @@ status = "pending"
 category = "changed"
 
 [[content.acceptance_criteria]]
-text = "Coordinates are Decimal(9|18, s) chosen by observed raw range, not io.geovortex.point.scaled; the header offset is read from the preserved LAS header"
-status = "pending"
-category = "changed"
-
-[[content.acceptance_criteria]]
 text = "No consumer needs to register a custom Arrow extension type to open or convert a VOPC file"
 status = "pending"
 category = "removed"
+
+[[content.acceptance_criteria]]
+text = "Coordinates are Decimal(18, s) with the scale from the LAS header, not io.geovortex.point.scaled; the offset is read from the header C-ROUNDTRIP preserves"
+status = "pending"
+category = "changed"

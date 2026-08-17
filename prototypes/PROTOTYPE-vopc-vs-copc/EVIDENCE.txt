@@ -4307,3 +4307,67 @@ WHAT THIS CHANGES
     NOT MEASURED. Query time and pushdown against a decimal column. The representation
     decision above is size and interop only; filters on a decimal may or may not push down
     as well as on an i32, and run 46 measured integer-coordinate pushdown for i32 alone.
+
+
+Run 57 — 2026-08-18 — declared decimal width does not need choosing
+------------------------------------------------------------------
+
+Run 56 left `Decimal32` against `Decimal64` unmeasured, which is what decides whether a
+writer needs to select a width from the observed range. Same tile, same raw integers, same
+scale; only the declared precision differs — 9 (32-bit physical) against 18 (64-bit).
+
+POSITION COLUMN, B/pt
+
+        representation            file order   morton   hilbert
+        default encodings
+          struct<i32>                   5.92     5.70      5.01
+          struct<decimal32> rel         5.91     5.75      5.16
+          struct<decimal64> rel         5.81     5.56      5.06
+        with Pco
+          struct<i32>                   3.25     3.14      3.10
+          struct<decimal32> rel         3.25     3.14      3.10
+          struct<decimal64> rel         3.22     3.13      3.09
+
+    The wider declaration is SMALLER, in all six pairings. That is the opposite of the
+    expected direction and the mechanism is NOT established: `narrowed_decimal` downcasts on
+    the observed values, not the declared precision — an `I64` decimal tries i8, i16, i32 and
+    lands on i32 for these values, which is the same primitive a `Decimal32` already is — so
+    both should hand an identical buffer to `compress_child`. They do not produce identical
+    files. The gap is 0.2% to 3.4%, always in `Decimal64`'s favour. Reported as measured; do
+    not repeat a mechanism for it.
+
+WHAT THIS SETTLES
+
+    No adaptive or opportunistic width selection. Declaring `Decimal(18, s)` always is
+    simpler than choosing, removes run 56's nine-digit representability limit against LAS's
+    ten-digit i32 range, and is not worse on this tile. The narrowing that matters happens
+    inside compression, on the values, where a writer cannot help.
+
+ROUND TRIP, BOTH PROFILES
+
+    `a_decimal_position_column_round_trips_bit_for_bit`, 8,452,432 points x 3 axes, default
+    encodings and Pco:
+
+        the unscaled integers come back identical
+        the declared scale survives
+        `raw * scale + offset` reproduces the source f64 BIT FOR BIT, per value
+
+    Which is the expected result — the physical type is a fixed integer either way — but it
+    is now checked rather than assumed, and it is checked under Pco, where the narrowing and
+    the numeric codec both apply.
+
+STILL NOT MEASURED
+
+    Pushdown. A window filters on coordinates, and the arm threads its representation into
+    the query-side predicate (`arms/vopc.rs`, the `scaled_coords` transform), so a decimal
+    needs a decimal-aware predicate before a filter can be compared. Run 46 measured
+    integer-coordinate pushdown for i32 alone. Until that is done the representation is
+    settled on size, losslessness and interop only.
+
+    CAVEAT ON THE TILE. `the_morton_column_decides_whether_the_ordering_pays` FAILS on this
+    30 m extract — ordered 132,261,232 against unordered 126,562,188 — and passes on the
+    default tile, where the whole suite is green. Not a regression: a 30 m square is already
+    spatially compact, so reordering buys less locality than the ordering columns cost. It
+    does mean the curve columns in runs 56 and 57 sit on a tile where ordering is marginal.
+    The representation comparisons are within-tile and unaffected; do not quote this tile's
+    curve deltas as an ordering result.

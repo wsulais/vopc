@@ -218,3 +218,122 @@ fn integer_coordinates_carry_the_same_points_as_f64_ones() {
         "the two representations must select the same window"
     );
 }
+
+/// A decimal position column survives the writer bit-for-bit, and decodes to the source's
+/// own `f64`.
+///
+/// The claim behind replacing `io.geovortex.point.scaled` with `Decimal(18, s)` is that the
+/// representation is the same fixed integer underneath, so nothing about losslessness
+/// changes — `DecimalScheme` narrows to the smallest integer type and hands that to the
+/// ordinary integer schemes. This checks the claim rather than assuming it: the unscaled
+/// integers must come back identical, and `raw * scale + offset` must reproduce the `f64` a
+/// LAS reader hands back, bit-for-bit.
+///
+/// Run under both encoding profiles, because the narrowing happens inside compression and
+/// Pco is the one we ship.
+#[test]
+fn a_decimal_position_column_round_trips_bit_for_bit() {
+    use vopc_bench::arms::vortex as arm3;
+    use vopc_bench::columns::Columns;
+    use vortex::array::IntoArray;
+    use vortex::array::VortexSessionExecute;
+    use vortex::array::arrays::DecimalArray;
+    use vortex::array::arrays::StructArray;
+    use vortex::array::arrays::struct_::StructArrayExt;
+    use vortex::array::dtype::DecimalDType;
+    use vortex::array::stream::ArrayStreamExt;
+    use vortex::array::validity::Validity;
+    use vortex::buffer::Buffer;
+    use vortex::file::OpenOptionsSessionExt;
+    use vortex::file::WriteOptionsSessionExt;
+
+    let Ok(inputs) = Inputs::discover() else {
+        eprintln!("skipping: benchmark tile absent");
+        return;
+    };
+    let c = Columns::from_las(&inputs.tile).unwrap();
+    let session = arm3::session();
+    let rt = arm3::runtime().unwrap();
+    let mut ctx = session.create_execution_ctx();
+
+    // LAS scales are powers of ten; anything else has no decimal scale and is out of scope.
+    let scale_digits = |las_scale: f64| -> i8 {
+        (0i8..=18)
+            .find(|s| (10f64.powi(-i32::from(*s)) - las_scale).abs() <= las_scale * 1e-12)
+            .expect("LAS scale is a power of ten")
+    };
+
+    for axis in 0..3usize {
+        let (las_scale, offset) = c.transforms[axis];
+        let scale = scale_digits(las_scale);
+        let raw: Vec<i64> = c.raw_axis(axis).unwrap().into_iter().map(i64::from).collect();
+        let source: &Vec<f64> = match axis {
+            0 => &c.x,
+            1 => &c.y,
+            _ => &c.z,
+        };
+
+        let column = DecimalArray::new(
+            Buffer::copy_from(&raw),
+            DecimalDType::try_new(18, scale).unwrap(),
+            Validity::NonNullable,
+        );
+        let table = StructArray::from_fields([("v", column.into_array())].as_slice())
+            .unwrap()
+            .into_array();
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("decimal.vortex");
+        rt.block_on(async {
+            let sink = tokio::fs::File::create(&path).await.unwrap();
+            arm3::write_options(&session)
+                .write(sink, table.to_array_stream())
+                .await
+                .unwrap();
+        });
+
+        let read = rt.block_on(async {
+            session
+                .open_options()
+                .open_path(&path)
+                .await
+                .unwrap()
+                .scan()
+                .unwrap()
+                .into_array_stream()
+                .unwrap()
+                .read_all()
+                .await
+                .unwrap()
+        });
+
+        let got = read.execute::<StructArray>(&mut ctx).unwrap();
+        let got = got
+            .unmasked_field_by_name("v")
+            .unwrap()
+            .clone()
+            .execute::<DecimalArray>(&mut ctx)
+            .unwrap();
+        assert_eq!(
+            got.decimal_dtype().scale(),
+            scale,
+            "axis {axis}: the scale did not survive the round trip"
+        );
+        let back = got.buffer::<i64>();
+        assert_eq!(
+            back.as_slice(),
+            raw.as_slice(),
+            "axis {axis}: the unscaled integers changed"
+        );
+
+        // The decoded coordinate must be the f64 a LAS reader produces, not merely close.
+        for (i, (r, want)) in raw.iter().zip(source.iter()).enumerate() {
+            let decoded = *r as f64 * las_scale + offset;
+            assert_eq!(
+                decoded.to_bits(),
+                want.to_bits(),
+                "axis {axis} row {i}: decoded {decoded} is not the source's {want}"
+            );
+        }
+    }
+}
