@@ -4668,3 +4668,81 @@ WHERE THIS LEAVES THE REPRESENTATION
     are the ones that priced it. And a file whose counts exceed nine digits still widens to
     `i64` and pays (a)'s blocking penalty unless a row cap is set — untested, because no tile
     here has such counts.
+
+
+Run 62 — 2026-08-18 — decimals against the CONFORMING representation, and what the geometry
+extension type is actually worth
+------------------------------------------------------------------------------------------
+
+Run 61 compared decimals against `io.geovortex.point.scaled`, which was never the conforming
+representation. `RFC-0001:C-COLUMNS` 3 requires the host's geometry extension type, so the
+comparison that decides adoption is decimals against `vortex.geo.point` over `f64` — and unlike
+the scaled extension, THAT column gets a real `GeometryAabb` and both spatial pruning rules.
+
+`bin/bytes_read`, counted at `read_at` rather than timed, so the numbers are cache-independent.
+Same tile (8,452,432 points), `VOPC_BLOCK_ROWS=49152` so both arms block identically.
+
+    case                          geo f64<ext>      decimal        delta
+    file bytes                       124893096    117972236        -5.5%
+    whole file                       124714360    117829140        -5.5%
+    position (all 3 axes)             51543220     44658000       -13.4%
+    position.z only                   16490492     13162424       -20.2%
+    position.z, filtered on z         15694724     12637708       -19.5%
+    position, filtered on level        1626040      1420484       -12.6%
+    position, filtered on x and y      9777056      8771732       -10.3%
+    position, ST_Intersects(box)      10677400  UNAVAILABLE            -
+    classification, x/y filter         6878760      6456944        -6.1%
+    classification, ST_Intersects     10680312  UNAVAILABLE            -
+
+    `ST_Intersects` on a decimal column errors: "operand {x=decimal(9,4), y=decimal(9,4),
+    z=decimal(9,4)} is not a native geometry type". It refuses cleanly at plan time rather than
+    silently not pruning, which is the good failure mode. `bytes_read` now prints it as a
+    result instead of aborting the table.
+
+THE AABB IS NOT THE BETTER PRUNER EVEN WHERE IT EXISTS. On the geo arm, the aabb path reads MORE
+than the per-axis range path for the same window and the same 152,817 rows: 10,677,400 against
+9,777,056 bytes, +9.2%. Projecting only `classification` it is 10,680,312 against 6,878,760, +55%
+— `GeoIntersects` needs the whole geometry column reconstituted, so it reads all three axes where
+the range predicate reads two. Run 18 said as much about per-axis `min`/`max` being "the same box,
+and the faster of the two"; this prices it at the IO boundary.
+
+    So dropping the geometry extension type does not cost pruning POWER. It costs the ability to
+    WRITE `ST_Intersects(position, box)` at all: a consumer must express a window as per-axis
+    ranges. For an axis-aligned window those are the same query. For a non-axis-aligned predicate
+    — polygon containment, distance — they are not, and nothing here measures that.
+
+WHAT ADOPTION BUYS AND COSTS, priced at last
+
+    Buys: 5.5% off the file, 13.4% off a three-axis position read, 20.2% off a single axis,
+    10.3% off a windowed filter, and nothing for a consumer to register. Exact round trip
+    (`a_decimal_position_column_round_trips_bit_for_bit`).
+
+    Costs: `GeometryAabb` and both spatial prune rules as EXPRESSIONS, GeoArrow conformance and
+    the Arrow geometry bridge, and — the item no measurement covers — the CRS's home. ADR-0004
+    counted "the coordinate reference system has exactly one home, travelling with the column"
+    as a positive of composing. A decimal struct has no extension metadata, so adopting decimals
+    requires giving the CRS a new home, which is a specification change and not a code one.
+
+    Row counts differ by ~17 on the windowed cases (152,817 against 152,834) and by 13,515 on the
+    z band, because the decimal path widens a translated bound by one stored count and the `f64`
+    path compares metres directly. That predates this work and run 59 records it.
+
+GOVERNANCE, which is where adoption actually happens
+
+    `C-COLUMNS` 3 says position MUST be stored in the host's geometry extension type, and that
+    the CRS MUST be carried in that column's extension metadata and MUST NOT be restated in the
+    declaration. Decimals violate all three. `ADR-0004` decided this exact question the other way
+    and its reversal-cost section anticipated this direction: "Moving *to* bare columns later is a
+    schema change that invalidates written files but requires no new mechanism."
+
+    ADR-0004 listed two negatives. Its first, per-axis projection, is now VOID: the shredding
+    patch gives an extension column per-axis layout children, so composing costs less than the
+    ADR assumed and that argues FOR the geometry type, not against it.
+
+    Its second is what this run answers, and the ADR flagged it as unmeasured in those words:
+    "Coordinates must be `f64`, so raw position costs twice what LAS's packed integers do, and
+    whether floating-point compression recovers that is unmeasured." It does not recover it.
+    ALP on `f64` coordinates leaves 5.5% on the file and 13.4% on a three-axis position read
+    against the same coordinates stored as the integers LAS already had. That, plus the
+    registration tax, is the whole remaining case for decimals — and it is now a number rather
+    than an expectation.

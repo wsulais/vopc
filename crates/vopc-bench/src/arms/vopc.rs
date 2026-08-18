@@ -137,12 +137,17 @@ impl VopcArm {
 
     /// The integer-coordinate arm ordered by a Hilbert curve instead of Z-order.
     ///
-    /// The same ordering with coordinates as `Decimal(18, s)` and no extension type.
+    /// The same ordering with coordinates as decimals and no extension type.
     ///
-    /// Run 56 and 57: the bytes match the integer representation, the round trip is exact,
-    /// and a consumer registers nothing. What is unpriced is query behaviour, which is what
-    /// this arm exists to measure — the position column is a plain struct, so spatial pruning
-    /// comes from per-axis zone maps rather than a geometry aabb.
+    /// The adopted alternative representation, opt-in beside `vortex.geo.point` rather than
+    /// replacing it — the trade is declared per file, not chosen by encoding profile, because
+    /// `[[RFC-0002:C-PROFILES]]` 7 rules the latter out. Run 62 prices it against the
+    /// conforming representation: 5.5% off the file, 13.4% off a three-axis position read,
+    /// 20.2% off one axis, 10.3% off a windowed filter, and `ST_Intersects` unavailable.
+    ///
+    /// The precision is chosen from the observed counts, which is what keeps the column's
+    /// canonical width — and therefore the file's blocking — the same as the integers it
+    /// stores. See `decimal_axis` and run 61.
     #[must_use]
     pub fn with_decimal_coords() -> Self {
         Self {

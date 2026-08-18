@@ -446,3 +446,113 @@ fn the_declared_decimal_precision_follows_the_counts() {
     assert_eq!(i32_precision(&[i32::MAX]), None);
     assert_eq!(i32_precision(&[i32::MIN]), None);
 }
+
+/// Ten-digit counts widen to `i64` and still round-trip.
+///
+/// A real LAS file keeps its counts inside `i32` by choosing an offset, but nothing keeps them
+/// inside NINE digits: a 200 km extent at 0.1 mm needs ten. Those files take the widening
+/// branch, so the branch is exercised rather than assumed — a synthetic axis, because no tile
+/// here has such counts.
+///
+/// Both halves are asserted: the stored width, because it is what decides the file's blocking,
+/// and `raw * scale + offset` bit-for-bit, because widening must not change the arithmetic.
+#[test]
+fn ten_digit_counts_widen_and_still_round_trip() {
+    use vopc_bench::arms::vortex as arm3;
+    use vortex::array::VortexSessionExecute;
+    use vortex::array::arrays::DecimalArray;
+    use vortex::array::dtype::DecimalType;
+
+    let session = arm3::session();
+    let mut ctx = session.create_execution_ctx();
+    let scale = 1e-4f64;
+    let offset = 357_987.787_454_567_f64;
+    let digits = arm3::decimal_scale(scale).unwrap();
+
+    // Straddles the nine-digit boundary in both directions, and stays inside `i32`.
+    let wide: Vec<i32> = vec![999_999_999, 1_000_000_000, -1_000_000_007, 2_000_000_003];
+    let narrow: Vec<i32> = vec![0, -1, 999_999_999];
+
+    let column = arm3::decimal_axis(&narrow, digits).unwrap();
+    let decimal = column.execute::<DecimalArray>(&mut ctx).unwrap();
+    assert_eq!(
+        decimal.values_type(),
+        DecimalType::I32,
+        "counts that fit nine digits must stay 32-bit, or the file blocks at half the rows"
+    );
+
+    let column = arm3::decimal_axis(&wide, digits).unwrap();
+    let decimal = column.execute::<DecimalArray>(&mut ctx).unwrap();
+    assert_eq!(
+        decimal.values_type(),
+        DecimalType::I64,
+        "ten-digit counts have no i32 decimal to declare"
+    );
+
+    let decoded = arm3::decode_decimal_axis(&decimal, (scale, offset));
+    let expected: Vec<f64> = wide.iter().map(|r| f64::from(*r) * scale + offset).collect();
+    for (got, want) in decoded.iter().zip(&expected) {
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "a widened decimal decoded to {got} where a LAS reader computes {want}"
+        );
+    }
+}
+
+/// A decimal position column converts to the GeoArrow-native `f64` representation and back,
+/// bit-for-bit, in both directions.
+///
+/// This is the interop guarantee the decimal representation rests on: it is not
+/// GeoArrow-conformant, and the answer to that is that a consumer converts at its IO boundary.
+/// An unchecked conversion claim is worth nothing, so both directions are asserted against what
+/// the geometry arm actually stores — `Columns::x/y/z` verbatim, which is the `f64` a
+/// `vortex.geo.point` carries.
+///
+/// Forward, `f64` to decimal, is the direction that can fail: it is only defined when every
+/// coordinate is exactly `raw * scale + offset` for an integer `raw`. `Columns::raw_axis`
+/// refuses otherwise, and that refusal is the conversion's precondition rather than an
+/// inconvenience — a coordinate off the scale grid is not representable in LAS either.
+#[test]
+fn a_decimal_position_column_converts_to_geoarrow_f64_and_back() {
+    use vopc_bench::arms::vortex as arm3;
+    use vopc_bench::columns::Columns;
+    use vortex::array::VortexSessionExecute;
+    use vortex::array::arrays::DecimalArray;
+
+    let Ok(inputs) = Inputs::discover() else {
+        eprintln!("skipping: benchmark tile absent");
+        return;
+    };
+    let c = Columns::from_las(&inputs.tile).unwrap();
+    let session = arm3::session();
+    let mut ctx = session.create_execution_ctx();
+
+    for axis in 0..3usize {
+        let (scale, offset) = c.transforms[axis];
+        let digits = arm3::decimal_scale(scale).unwrap();
+        // What a `vortex.geo.point` stores for this axis, unmodified.
+        let geo: &Vec<f64> = match axis {
+            0 => &c.x,
+            1 => &c.y,
+            _ => &c.z,
+        };
+
+        // f64 -> decimal, through the same path the writer uses, so the narrowed precision
+        // this profile declares is what gets tested rather than a wider stand-in.
+        let raw = c.raw_axis(axis).unwrap();
+        let column = arm3::decimal_axis(&raw, digits).unwrap();
+        let decimal = column.execute::<DecimalArray>(&mut ctx).unwrap();
+        assert_eq!(decimal.len(), geo.len(), "axis {axis} lost rows converting to decimal");
+
+        // decimal -> f64, which is what a consumer does at its IO boundary.
+        let back = arm3::decode_decimal_axis(&decimal, (scale, offset));
+        for (i, (got, want)) in back.iter().zip(geo).enumerate() {
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "axis {axis} row {i}: converted back to {got}, geometry column holds {want}"
+            );
+        }
+    }
+}

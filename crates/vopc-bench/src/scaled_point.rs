@@ -3,6 +3,16 @@
 
 //! `io.geovortex.point.scaled` — a point whose storage is what LAS actually holds.
 //!
+//! **RETIRED AS A CANDIDATE REPRESENTATION.** `Decimal(p, s)` supersedes it exactly: run 61
+//! measures the same bytes, the same blocking, the same splits, the same visited chunks and the
+//! same query timings to within 2%, with nothing for a consumer to register and a checked
+//! conversion to GeoArrow `f64`. Run 61 also found the one thing this type was supposed to add —
+//! a column-level zone statistic — to be EMPTY, because `min_max` returns `None` for struct
+//! storage and `GeometryAabb` binds only for native geometries, which this is not.
+//!
+//! It is kept, not deleted: runs 20 through 62 measured against it, and removing the arm would
+//! make its own evidence unreproducible. Nothing new should be built on it.
+//!
 //! `Struct<x, y, z>` of non-nullable `i32`, plus a per-axis `(scale, offset)` in the
 //! extension metadata, so `value = raw * scale + offset` recovers the `f64` coordinate
 //! exactly. This is option (c) of `EVIDENCE.txt` run 20: a `vortex.geo.point`-shaped

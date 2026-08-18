@@ -37,7 +37,6 @@ use vopc_bench::measure::build_primary;
 use vortex::array::expr::Expression;
 use vortex::array::expr::and;
 use vortex::array::expr::eq;
-use vortex::array::expr::ext_storage;
 use vortex::array::expr::get_item;
 use vortex::array::expr::gt_eq;
 use vortex::array::expr::lit;
@@ -180,6 +179,10 @@ fn main() -> anyhow::Result<()> {
     // Bytes at the IO boundary can. See `EVIDENCE.txt` run 45.
     let arm = match std::env::var("VOPC_BENCH_ARM").as_deref() {
         Ok("int") | Ok("i32-morton") => VopcArm::with_scaled_coords(),
+        // `decimal` is the case for dropping the geometry extension type. It cannot express
+        // the `ST_Intersects` row at all — `GeoIntersects` needs a geometry column — so what
+        // this arm prices is the per-axis range predicate standing in for an aabb prune.
+        Ok("decimal") => VopcArm::with_decimal_coords(),
         Ok("i32-hilbert") => VopcArm::with_hilbert(),
         Ok("f64-hilbert") => VopcArm::matrix(
             "4a-f64-hilbert",
@@ -204,7 +207,11 @@ fn main() -> anyhow::Result<()> {
     let artifact = build_primary(&arm, &inputs)?;
 
     let position = position_expr;
-    let axis = |name: &str| get_item(name, ext_storage(position()));
+    // The axis path differs by representation: a decimal column is a plain struct, an
+    // extension column keeps its storage one level down.
+    let axis = |name: &str| {
+        arm3::stored_axis(&artifact, name).expect("resolving the stored axis path")
+    };
     let level_at_most = |k: u8| lt_eq(get_item("level", root()), lit(k));
     let between = |e: Expression, lo: f64, hi: f64| {
         and(gt_eq(e.clone(), lit(lo)), lt_eq(e, lit(hi)))
@@ -293,11 +300,24 @@ fn main() -> anyhow::Result<()> {
     );
     println!("{:<28} {:>12} {:>14} {:>8} {:>9}", "case", "rows", "bytes read", "reads", "of file");
     for (label, projection, filter) in cases {
-        let (rows, bytes, reads) = measure(&artifact, projection, filter)?;
-        println!(
-            "{label:<28} {rows:>12} {bytes:>14} {reads:>8} {:>8.1}%",
-            100.0 * bytes as f64 / artifact.size.total as f64
-        );
+        // A case a representation cannot express is a result, not a failure to report. The
+        // decimal arm cannot run `ST_Intersects` at all — `GeoIntersects` refuses a column
+        // that is not a native geometry — and that refusal is precisely what dropping the
+        // geometry extension type costs, so it is printed rather than aborting the table.
+        match measure(&artifact, projection, filter) {
+            Ok((rows, bytes, reads)) => println!(
+                "{label:<28} {rows:>12} {bytes:>14} {reads:>8} {:>8.1}%",
+                100.0 * bytes as f64 / artifact.size.total as f64
+            ),
+            Err(err) => println!(
+                "{label:<28} {:>12} {:>14} {:>8} {:>9}   ({})",
+                "-",
+                "unavailable",
+                "-",
+                "-",
+                err.root_cause()
+            ),
+        }
     }
     Ok(())
 }

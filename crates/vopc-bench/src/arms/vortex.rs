@@ -241,6 +241,41 @@ pub fn decimal_axis_dtype(
         .with_context(|| format!("position.{name} is {axis}, not a decimal"))
 }
 
+/// One decimal coordinate axis over `raw` counts at `scale` decimal places.
+///
+/// The declared precision decides the column's CANONICAL WIDTH, and the coalescing stage sizes
+/// a data block in canonical bytes. Declaring `Decimal(18, s)` unconditionally makes the axis
+/// `i64`, so it holds half the rows of the `i32` it replaces: twice the blocks, twice the
+/// splits a filter registers, and a file that prunes at a different granularity from the one it
+/// is being compared to. Run 61 measured that as the whole of runs 58-60's decimal residual.
+///
+/// Counts that need ten digits have no `i32` decimal to declare and widen, paying exactly that
+/// cost unless a row cap is set. Real LAS files keep counts inside `i32` by choosing an offset,
+/// but nothing keeps them inside nine digits.
+///
+/// # Errors
+/// Propagates an invalid precision/scale pairing.
+pub fn decimal_axis(raw: &[i32], scale: i8) -> anyhow::Result<ArrayRef> {
+    use ::vortex::array::arrays::DecimalArray;
+    use ::vortex::array::dtype::DecimalDType;
+
+    if let Some(precision) = i32_precision(raw) {
+        return Ok(DecimalArray::new(
+            Buffer::copy_from(raw),
+            DecimalDType::try_new(precision, scale)?,
+            Validity::NonNullable,
+        )
+        .into_array());
+    }
+    let wide: Vec<i64> = raw.iter().copied().map(i64::from).collect();
+    Ok(DecimalArray::new(
+        Buffer::copy_from(&wide),
+        DecimalDType::try_new(I64_PRECISION, scale)?,
+        Validity::NonNullable,
+    )
+    .into_array())
+}
+
 /// The position column in `repr`.
 ///
 /// For `GeoF64` the geometry tag is kept unconditionally: shredding happens in the layout
@@ -254,29 +289,7 @@ pub fn decimal_axis_dtype(
 fn position_column(c: &Columns, repr: CoordRepr) -> anyhow::Result<ArrayRef> {
     if repr == CoordRepr::Decimal {
         let axis = |i: usize| -> anyhow::Result<ArrayRef> {
-            let scale = decimal_scale(c.transforms[i].0)?;
-            let raw = c.raw_axis(i)?;
-            // The declared precision decides the column's CANONICAL WIDTH, and the
-            // coalescing stage sizes a data block in canonical bytes. A `Decimal(18, s)`
-            // axis is `i64`, so it holds half the rows of the `i32` axis it replaces:
-            // twice the blocks, twice the splits a filter registers, and a file that
-            // prunes at a different granularity from the one it is being compared to.
-            // Run 61 measured that, and it is the whole of runs 58-60's decimal residual.
-            if let Some(precision) = i32_precision(&raw) {
-                return Ok(::vortex::array::arrays::DecimalArray::new(
-                    Buffer::copy_from(&raw),
-                    ::vortex::array::dtype::DecimalDType::try_new(precision, scale)?,
-                    Validity::NonNullable,
-                )
-                .into_array());
-            }
-            let wide: Vec<i64> = raw.into_iter().map(i64::from).collect();
-            Ok(::vortex::array::arrays::DecimalArray::new(
-                Buffer::copy_from(&wide),
-                ::vortex::array::dtype::DecimalDType::try_new(I64_PRECISION, scale)?,
-                Validity::NonNullable,
-            )
-            .into_array())
+            decimal_axis(&c.raw_axis(i)?, decimal_scale(c.transforms[i].0)?)
         };
         // A plain struct: no extension, so a consumer needs to register nothing, and the
         // per-axis zone maps take over the spatial pruning a geometry aabb would have done.
