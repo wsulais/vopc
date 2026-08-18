@@ -3013,6 +3013,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "prototype-gpu-decode"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "vopc-bench",
+ "vortex",
+ "vortex-btrblocks",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"

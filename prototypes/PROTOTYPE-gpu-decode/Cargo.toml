@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+# SPDX-FileCopyrightText: Copyright the GeoVortex contributors
+
+# THROWAWAY. See NOTES.md. Delete this crate once the verdict is recorded.
+[package]
+name = "prototype-gpu-decode"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "PROTOTYPE — what a CUDA-decodable encoding restriction costs a VOPC file"
+
+[dependencies]
+anyhow.workspace = true
+vopc-bench = { path = "../../crates/vopc-bench" }
+vortex.workspace = true
+vortex-btrblocks.workspace = true
+
+[[bin]]
+name = "prototype-gpu-decode"
+path = "src/main.rs"

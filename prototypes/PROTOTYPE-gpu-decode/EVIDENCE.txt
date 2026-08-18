@@ -1,0 +1,250 @@
+SPDX-License-Identifier: Apache-2.0 OR MIT
+SPDX-FileCopyrightText: Copyright the GeoVortex contributors
+
+PROTOTYPE-gpu-decode — EVIDENCE
+===============================
+
+Date      2026-08-19
+Harness   prototypes/PROTOTYPE-gpu-decode, release profile
+Upstream  vortex 0.83.0 (crates.io), features tokio + unstable_encodings
+Input     /tank/pointcloud/analysis-omar/work/block003_c5/t13_12.laz
+          5,627,177 points, LAS 1.4 pf7 + 20 B Extra Bytes
+Metric    ArrayRef::nbytes() summed over 8192-row chunks. NOT file size.
+
+
+### --coord scaled
+
+VOPC leaf columns — coord repr scaled, 5627177 points, 8192-row chunks
+bytes = ArrayRef::nbytes() summed over chunks: encoded payload, not file size
+* marks a column a point-cloud renderer binds directly
+
+column                     default         pco        cuda   cuda+scan  vs dflt   vs pco
+--------------------------------------------------------------------------------------------
+position.x *               6301570     3426921     6559302     6301570       4%      91%
+position.y *               6598082     3655078     6801228     6598082       3%      86%
+position.z *               2789022      899738     3021592     2879474       8%     236%
+intensity *               11170508     9551508    11170508    11170508       0%      17%
+returns.number                1374        1374        1374        1374       0%       0%
+returns.count                 1374        1374        1374        1374       0%       0%
+classification *            616318      233870      646835      646835       5%     177%
+flags.synthetic               1374        1374        1374        1374       0%       0%
+flags.key_point               1374        1374        1374        1374       0%       0%
+flags.withheld                1374        1374        1374        1374       0%       0%
+flags.overlap                 1374        1374        1374        1374       0%       0%
+scan.angle                    1374        1374        1374        1374       0%       0%
+scan.direction_positive        1374        1374        1374        1374       0%       0%
+scan.edge_of_flight_line        1374        1374        1374        1374       0%       0%
+scan.channel                  1374        1374        1374        1374       0%       0%
+user_data                     1374        1374        1374        1374       0%       0%
+point_source_id               1374        1374        1374        1374       0%       0%
+gps_time                      6183        6183        6183        6183       0%       0%
+color.red *                5579446     4157226     5579446     5579446       0%      34%
+color.green *              5572408     4137253     5572408     5572408       0%      35%
+color.blue *               4950142     4133300     4950142     4950142       0%      20%
+tree_id                     669804      288905      723491      722637       8%     150%
+seed_id                     577454      240245      622265      620747       8%     159%
+HeightAboveGround          9598960     6877615     9682142     9680018       1%      41%
+Planarity                 18201907    17340351    21133062    18201907      16%      22%
+Verticality               17088046    16253345    18655431    17088046       9%      15%
+level                         1434        1434        1434        1434       0%       0%
+morton                     9681360     4663597    15438788     9681360      59%     231%
+--------------------------------------------------------------------------------------------
+TOTAL                     99419132    75883057   110580745    99717285      11%      46%
+RENDER PAYLOAD *          43577496    30194894    44301461    43698465       2%      47%
+
+bytes/point   total: 17.67 default | 13.49 pco | 19.65 cuda | 17.72 cuda+scan
+bytes/point payload: 7.74 default | 5.37 pco | 7.87 cuda | 7.77 cuda+scan
+
+putting Delta and ALPRD back recovers 10863460 bytes (97% of the restriction's cost)
+
+encodings chosen (dominant cascade per column, [n/total] when chunks disagree):
+column                 default                        cuda                          
+------------------------------------------------------------------------------------
+position.x             for(bitpacked) [525/687]       for(bitpacked) [685/687]        <-- changed
+position.y             for(bitpacked) [566/687]       for(bitpacked) [685/687]        <-- changed
+position.z             for(bitpacked) [195/687]       for(bitpacked) [237/687]        <-- changed
+intensity              primitive [626/687]            primitive [626/687]           
+returns.number         constant                       constant                      
+returns.count          constant                       constant                      
+classification         sparse(primitive,runend) [230/687] runend(primitive,dict(bitpacked,primitive)) [245/687]  <-- changed
+flags.synthetic        constant                       constant                      
+flags.key_point        constant                       constant                      
+flags.withheld         constant                       constant                      
+flags.overlap          constant                       constant                      
+scan.angle             constant                       constant                      
+scan.direction_positive constant                       constant                      
+scan.edge_of_flight_line constant                       constant                      
+scan.channel           constant                       constant                      
+user_data              constant                       constant                      
+point_source_id        constant                       constant                      
+gps_time               constant                       constant                      
+color.red              bitpacked [630/687]            bitpacked [630/687]           
+color.green            bitpacked [621/687]            bitpacked [621/687]           
+color.blue             bitpacked [684/687]            bitpacked [684/687]           
+tree_id                runend(primitive,dict(bitpacked,primitive)) [213/687] runend(primitive,dict(bitpacked,primitive)) [255/687]  <-- changed
+seed_id                runend(primitive,dict(bitpacked,primitive)) [264/687] runend(primitive,dict(bitpacked,primitive)) [323/687]  <-- changed
+HeightAboveGround      alp(bitpacked,primitive,primitive,primitive) [287/687] alp(bitpacked,primitive,primitive,primitive) [291/687]  <-- changed
+Planarity              alprd(bitpacked,bitpacked,primitive,primitive) [568/687] alp(for(bitpacked),primitive,primitive,primitive) [550/687]  <-- changed
+Verticality            alprd(bitpacked,bitpacked,primitive,primitive) [525/687] alp(for(bitpacked),primitive,primitive,primitive) [492/687]  <-- changed
+level                  constant [677/687]             constant [677/687]            
+morton                 delta(primitive,bitpacked) [621/687] for(bitpacked) [675/687]        <-- changed
+
+--- record the verdict in prototypes/PROTOTYPE-gpu-decode/NOTES.md, then delete this crate ---
+
+### --coord geo
+
+VOPC leaf columns — coord repr geo, 5627177 points, 8192-row chunks
+bytes = ArrayRef::nbytes() summed over chunks: encoded payload, not file size
+* marks a column a point-cloud renderer binds directly
+
+column                     default         pco        cuda   cuda+scan  vs dflt   vs pco
+--------------------------------------------------------------------------------------------
+position.x *               6788047     4087901     6960857     6788047       3%      70%
+position.y *               6846444     3963559     7002064     6846444       2%      77%
+position.z *               3066863     1238744     3338070     3291682       9%     169%
+intensity *               11170508     9551508    11170508    11170508       0%      17%
+returns.number                1374        1374        1374        1374       0%       0%
+returns.count                 1374        1374        1374        1374       0%       0%
+classification *            616318      233870      646835      646835       5%     177%
+flags.synthetic               1374        1374        1374        1374       0%       0%
+flags.key_point               1374        1374        1374        1374       0%       0%
+flags.withheld                1374        1374        1374        1374       0%       0%
+flags.overlap                 1374        1374        1374        1374       0%       0%
+scan.angle                    1374        1374        1374        1374       0%       0%
+scan.direction_positive        1374        1374        1374        1374       0%       0%
+scan.edge_of_flight_line        1374        1374        1374        1374       0%       0%
+scan.channel                  1374        1374        1374        1374       0%       0%
+user_data                     1374        1374        1374        1374       0%       0%
+point_source_id               1374        1374        1374        1374       0%       0%
+gps_time                      6183        6183        6183        6183       0%       0%
+color.red *                5579446     4157226     5579446     5579446       0%      34%
+color.green *              5572408     4137253     5572408     5572408       0%      35%
+color.blue *               4950142     4133300     4950142     4950142       0%      20%
+tree_id                     669804      288905      723491      722637       8%     150%
+seed_id                     577454      240245      622265      620747       8%     159%
+HeightAboveGround          9598960     6877615     9682142     9680018       1%      41%
+Planarity                 18201907    17340351    21133062    18201907      16%      22%
+Verticality               17088046    16253345    18655431    17088046       9%      15%
+level                         1434        1434        1434        1434       0%       0%
+morton                     9681360     4663597    15438788     9681360      59%     231%
+--------------------------------------------------------------------------------------------
+TOTAL                    100431812    77191524   111499614   100864332      11%      44%
+RENDER PAYLOAD *          44590176    31503361    45220330    44845512       1%      44%
+
+bytes/point   total: 17.85 default | 13.72 pco | 19.81 cuda | 17.92 cuda+scan
+bytes/point payload: 7.92 default | 5.60 pco | 8.04 cuda | 7.97 cuda+scan
+
+putting Delta and ALPRD back recovers 10635282 bytes (96% of the restriction's cost)
+
+encodings chosen (dominant cascade per column, [n/total] when chunks disagree):
+column                 default                        cuda                          
+------------------------------------------------------------------------------------
+position.x             alp(for(bitpacked)) [487/687]  alp(for(bitpacked)) [625/687]   <-- changed
+position.y             alp(for(bitpacked)) [546/687]  alp(for(bitpacked)) [658/687]   <-- changed
+position.z             dict(rle(bitpacked,delta(primitive,bitpacked),primitive),primitive) [83/687] alp(for(bitpacked)) [102/687]   <-- changed
+intensity              primitive [626/687]            primitive [626/687]           
+returns.number         constant                       constant                      
+returns.count          constant                       constant                      
+classification         sparse(primitive,runend) [230/687] runend(primitive,dict(bitpacked,primitive)) [245/687]  <-- changed
+flags.synthetic        constant                       constant                      
+flags.key_point        constant                       constant                      
+flags.withheld         constant                       constant                      
+flags.overlap          constant                       constant                      
+scan.angle             constant                       constant                      
+scan.direction_positive constant                       constant                      
+scan.edge_of_flight_line constant                       constant                      
+scan.channel           constant                       constant                      
+user_data              constant                       constant                      
+point_source_id        constant                       constant                      
+gps_time               constant                       constant                      
+color.red              bitpacked [630/687]            bitpacked [630/687]           
+color.green            bitpacked [621/687]            bitpacked [621/687]           
+color.blue             bitpacked [684/687]            bitpacked [684/687]           
+tree_id                runend(primitive,dict(bitpacked,primitive)) [213/687] runend(primitive,dict(bitpacked,primitive)) [255/687]  <-- changed
+seed_id                runend(primitive,dict(bitpacked,primitive)) [264/687] runend(primitive,dict(bitpacked,primitive)) [323/687]  <-- changed
+HeightAboveGround      alp(bitpacked,primitive,primitive,primitive) [287/687] alp(bitpacked,primitive,primitive,primitive) [291/687]  <-- changed
+Planarity              alprd(bitpacked,bitpacked,primitive,primitive) [568/687] alp(for(bitpacked),primitive,primitive,primitive) [550/687]  <-- changed
+Verticality            alprd(bitpacked,bitpacked,primitive,primitive) [525/687] alp(for(bitpacked),primitive,primitive,primitive) [492/687]  <-- changed
+level                  constant [677/687]             constant [677/687]            
+morton                 delta(primitive,bitpacked) [621/687] for(bitpacked) [675/687]        <-- changed
+
+--- record the verdict in prototypes/PROTOTYPE-gpu-decode/NOTES.md, then delete this crate ---
+
+### --coord decimal
+
+VOPC leaf columns — coord repr decimal, 5627177 points, 8192-row chunks
+bytes = ArrayRef::nbytes() summed over chunks: encoded payload, not file size
+* marks a column a point-cloud renderer binds directly
+
+column                     default         pco        cuda   cuda+scan  vs dflt   vs pco
+--------------------------------------------------------------------------------------------
+position.x *               6301570     3426921     6559302     6301570       4%      91%
+position.y *               6598082     3655078     6801228     6598082       3%      86%
+position.z *               2448605     1906534     2830442     2648962      16%      48%
+intensity *               11170508     9551508    11170508    11170508       0%      17%
+returns.number                1374        1374        1374        1374       0%       0%
+returns.count                 1374        1374        1374        1374       0%       0%
+classification *            616318      233870      646835      646835       5%     177%
+flags.synthetic               1374        1374        1374        1374       0%       0%
+flags.key_point               1374        1374        1374        1374       0%       0%
+flags.withheld                1374        1374        1374        1374       0%       0%
+flags.overlap                 1374        1374        1374        1374       0%       0%
+scan.angle                    1374        1374        1374        1374       0%       0%
+scan.direction_positive        1374        1374        1374        1374       0%       0%
+scan.edge_of_flight_line        1374        1374        1374        1374       0%       0%
+scan.channel                  1374        1374        1374        1374       0%       0%
+user_data                     1374        1374        1374        1374       0%       0%
+point_source_id               1374        1374        1374        1374       0%       0%
+gps_time                      6183        6183        6183        6183       0%       0%
+color.red *                5579446     4157226     5579446     5579446       0%      34%
+color.green *              5572408     4137253     5572408     5572408       0%      35%
+color.blue *               4950142     4133300     4950142     4950142       0%      20%
+tree_id                     669804      288905      723491      722637       8%     150%
+seed_id                     577454      240245      622265      620747       8%     159%
+HeightAboveGround          9598960     6877615     9682142     9680018       1%      41%
+Planarity                 18201907    17340351    21133062    18201907      16%      22%
+Verticality               17088046    16253345    18655431    17088046       9%      15%
+level                         1434        1434        1434        1434       0%       0%
+morton                     9681360     4663597    15438788     9681360      59%     231%
+--------------------------------------------------------------------------------------------
+TOTAL                     99078715    76889853   110389595    99486773      11%      44%
+RENDER PAYLOAD *          43237079    31201690    44110311    43467953       2%      41%
+
+bytes/point   total: 17.61 default | 13.66 pco | 19.62 cuda | 17.68 cuda+scan
+bytes/point payload: 7.68 default | 5.54 pco | 7.84 cuda | 7.72 cuda+scan
+
+putting Delta and ALPRD back recovers 10902822 bytes (96% of the restriction's cost)
+
+encodings chosen (dominant cascade per column, [n/total] when chunks disagree):
+column                 default                        cuda                          
+------------------------------------------------------------------------------------
+position.x             decimal_byte_parts(for(bitpacked)) [525/687] decimal_byte_parts(for(bitpacked)) [685/687]  <-- changed
+position.y             decimal_byte_parts(for(bitpacked)) [566/687] decimal_byte_parts(for(bitpacked)) [685/687]  <-- changed
+position.z             decimal_byte_parts(runend) [107/687] decimal_byte_parts(runend) [203/687]  <-- changed
+intensity              primitive [626/687]            primitive [626/687]           
+returns.number         constant                       constant                      
+returns.count          constant                       constant                      
+classification         sparse(primitive,runend) [230/687] runend(primitive,dict(bitpacked,primitive)) [245/687]  <-- changed
+flags.synthetic        constant                       constant                      
+flags.key_point        constant                       constant                      
+flags.withheld         constant                       constant                      
+flags.overlap          constant                       constant                      
+scan.angle             constant                       constant                      
+scan.direction_positive constant                       constant                      
+scan.edge_of_flight_line constant                       constant                      
+scan.channel           constant                       constant                      
+user_data              constant                       constant                      
+point_source_id        constant                       constant                      
+gps_time               constant                       constant                      
+color.red              bitpacked [630/687]            bitpacked [630/687]           
+color.green            bitpacked [621/687]            bitpacked [621/687]           
+color.blue             bitpacked [684/687]            bitpacked [684/687]           
+tree_id                runend(primitive,dict(bitpacked,primitive)) [213/687] runend(primitive,dict(bitpacked,primitive)) [255/687]  <-- changed
+seed_id                runend(primitive,dict(bitpacked,primitive)) [264/687] runend(primitive,dict(bitpacked,primitive)) [323/687]  <-- changed
+HeightAboveGround      alp(bitpacked,primitive,primitive,primitive) [287/687] alp(bitpacked,primitive,primitive,primitive) [291/687]  <-- changed
+Planarity              alprd(bitpacked,bitpacked,primitive,primitive) [568/687] alp(for(bitpacked),primitive,primitive,primitive) [550/687]  <-- changed
+Verticality            alprd(bitpacked,bitpacked,primitive,primitive) [525/687] alp(for(bitpacked),primitive,primitive,primitive) [492/687]  <-- changed
+level                  constant [677/687]             constant [677/687]            
+morton                 delta(primitive,bitpacked) [621/687] for(bitpacked) [675/687]        <-- changed
+
+--- record the verdict in prototypes/PROTOTYPE-gpu-decode/NOTES.md, then delete this crate ---
