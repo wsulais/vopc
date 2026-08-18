@@ -31,6 +31,7 @@ clauses = [
     "clauses/C-VERIFY.toml",
     "clauses/C-EXTENT.toml",
     "clauses/C-ALIGN.toml",
+    "clauses/C-SURFACE.toml",
 ]
 
 [[changelog]]

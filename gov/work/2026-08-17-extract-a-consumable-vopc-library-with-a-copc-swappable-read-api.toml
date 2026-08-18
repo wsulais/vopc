@@ -33,6 +33,8 @@ notes = [
     "RFC-0002:C-PROFILES 7 forbids selecting coordinate representation by profile. Follow C-PROFILES 8's treatment of the ordering curve instead: a declared per-file choice governed by its own clause, not a fast/compact variant. C-COLUMNS 3 and C-ATTRS gain a second permitted representation; C-DECLARE gains the declaration.",
     "Decimal to f64 conversion is enforced, not asserted: a_decimal_position_column_converts_to_geoarrow_f64_and_back compares against exactly what a vortex.geo.point stores, bit-for-bit, both directions, on real tile values. The forward direction's precondition is that every coordinate be exactly raw*scale+offset for integer raw, which Columns::raw_axis already refuses to violate.",
     "Run 62: at matched blocking, decimals are 5.5% off the file, 13.4% off a three-axis position read, 20.2% off one axis and 10.3% off a windowed filter against vortex.geo.point<f64>. ST_Intersects is unavailable on a decimal column and refuses at plan time. On the geo arm the aabb path reads MORE than the per-axis range path for the same rows, so the geometry type buys the expression rather than pruning power.",
+    "Each test cites its clause: // verifies [[RFC-ID:C-X]] <item>; govctl check validates refs, and gov/guard/scripts/check-citations.py fails on a stale item anchor or a citation missing from refs.",
+    "Axis has NO get(i) -> f64 by design: it is opaque over a private representation enum, so a per-element accessor would match on that enum once per element and put a branch back inside the row loop. decode_into(&mut [f64]) matches once per batch. Per-batch dispatch is free, which is why DataFusion boxes its batch stream.",
 ]
 
 [[content.acceptance_criteria]]
@@ -46,12 +48,12 @@ status = "pending"
 category = "added"
 
 [[content.acceptance_criteria]]
-text = "The columnar read path is a pre-wired vortex ScanBuilder, not a bespoke batch API; VOPC owns only the bounds and level to predicate translation"
+text = "The primitive is a Stream of PointBatch, a thin SoA newtype over vortex's StructArray with as_struct/to_record_batch escape hatches; VOPC owns only the bounds/level predicate translation and coordinate recovery"
 status = "pending"
 category = "added"
 
 [[content.acceptance_criteria]]
-text = "A point-iterator adapter mirrors copc-rs - points(LodSelection, BoundsSelection) yields the same points as CopcReader over the same source"
+text = "The copc-rs point-set equality check passes - the same points as CopcReader over the same source - as a CONFORMANCE TEST, not as a shipped surface"
 status = "pending"
 category = "added"
 
@@ -69,3 +71,23 @@ category = "removed"
 text = "Coordinates are decimals with the scale from the LAS header and a precision chosen from the observed counts, not io.geovortex.point.scaled; the offset is read from the header C-ROUNDTRIP preserves"
 status = "pending"
 category = "changed"
+
+[[content.acceptance_criteria]]
+text = "verifies [[RFC-0001:C-SURFACE]] 1: a projection of one declared column retrieves fewer bytes than a projection of all of them, over the same file"
+status = "pending"
+category = "added"
+
+[[content.acceptance_criteria]]
+text = "verifies [[RFC-0001:C-SURFACE]] 2: a bounded query retrieves fewer bytes than an unbounded query returning the same columns, over the same file"
+status = "pending"
+category = "added"
+
+[[content.acceptance_criteria]]
+text = "verifies [[RFC-0001:C-SURFACE]] 3: a column-oriented interface exists, and no interface iterates rows across batches"
+status = "pending"
+category = "added"
+
+[[content.acceptance_criteria]]
+text = "verifies [[RFC-0001:C-SURFACE]] 4: one consumer source reads two files differing only in coordinate representation and yields the same coordinates"
+status = "pending"
+category = "added"

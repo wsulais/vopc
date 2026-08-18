@@ -73,7 +73,7 @@ property.
 
 Item (5) is what stops the profile from becoming decoration. Without it a writer
 could label anything `fast`, and the label would carry no information. With it the
-claim is falsifiable on any corpus, which is the same standard `C-VERIFY` applies to
+claim is falsifiable on any corpus, which is the same standard [[RFC-0001:C-VERIFY]] applies to
 the ordering.
 
 Items (7) and (8) are included because both were proposed as profile axes and

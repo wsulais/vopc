@@ -1,0 +1,86 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-SURFACE"
+title = "Reader surface"
+kind = "normative"
+status = "active"
+
+[content]
+text = """
+`C-COLUMNS` 3 obliges a conforming FILE to permit a projection that reads the ordering
+columns without the position column, and the ordering clauses oblige it to make a
+bounded query selective. Nothing yet obliges a READER to let anyone use either. A
+reader whose only public entry point yields one point at a time decodes every
+conforming file correctly and forfeits both guarantees, because a caller cannot say
+which columns it wants and a per-point interface must materialise every projected
+column for every row it emits. The file keeps its properties and the consumer never
+sees them, which is the failure this clause prevents.
+
+1. A conforming reader MUST expose, through its public interface, a projection over
+   the declared columns.
+   - A reader whose public interface cannot express a projection is non-conforming
+     however correctly it decodes.
+   - The projection MUST reach the file's own column selection rather than being
+     applied after decoding. This is decidable by measurement, not inspection: bytes
+     retrieved for a projection of one declared column MUST be less than for a
+     projection of all of them, over the same file.
+2. A conforming reader MUST expose a bounded query over the level column and the
+   position column.
+   - Bytes retrieved for a bounded query MUST be less than for an unbounded query
+     returning the same columns, over the same file.
+   - A reader that reports bytes retrieved MUST make both this comparison and (1)'s
+     available as measurements. A reader that does not MUST declare the two
+     comparisons unverified, and MUST NOT assert either.
+3. A reader MAY offer a row-oriented interface, and MUST NOT offer one as its only
+   interface.
+   - Where both are offered, the row-oriented one MUST be documented as costing a
+     per-row materialisation that the column-oriented one does not.
+4. A conforming reader MUST read coordinates from every representation `C-COLUMNS` 3
+   permits through one call site, unchanged between them.
+   - The check is that the same consumer source, recompiled against nothing, reads two
+     files that differ only in coordinate representation and yields the same
+     coordinates.
+   - A reader MAY expose the stored representation and stored values in addition, for a
+     consumer that wants the integers rather than the coordinates.
+
+#### Rationale
+
+Item (1)'s second bullet is what makes the obligation more than a naming exercise. An
+interface can accept a projection argument and honour it by decoding everything and
+discarding the rest, which satisfies any test written against the returned columns and
+none written against the bytes moved. Requiring the comparison to be measured is what
+distinguishes a reader that pushes a projection down from one that filters after the
+fact, and it is why (2) obliges byte reporting rather than treating it as a diagnostic
+convenience.
+
+Item (2)'s second bullet, and (1)'s reliance on the same instrument, follow the shape
+`C-VERIFY` already uses: a check a reader cannot perform must be declared unperformed
+rather than assumed passed. Byte accounting is deliberately not obligatory — a minimal
+reader that never instruments its retrievals is conforming, and would have been
+excluded by an obligation to measure. What it may not do is claim a bound it cannot
+demonstrate, which is why the refusal half of (2) is written as a prohibition on the
+assertion rather than a requirement to instrument.
+
+Item (3) permits the row interface deliberately rather than forbidding it. A consumer
+migrating from a per-point format has one, and a format that refused to meet it there
+would be refused in turn. What (3) forbids is the row interface being the *only* one,
+because that is the case where the file's projectability becomes unreachable. The
+documentation obligation exists because the two interfaces differ by a cost that is
+invisible at the call site and easily an order of magnitude.
+
+Item (4) is what keeps a coordinate representation an encoding decision rather than a
+consumer-visible one. Without it, every consumer branches on representation and a file
+cannot change representation without breaking them — which would make the choice
+`C-COLUMNS` 3 permits unusable in practice, since no writer would strand its readers.
+It is stated as a recompilation test rather than as "MUST NOT require a consumer to
+know", because the latter has no verification path: any implementation may assert that
+its consumers need not know. Two files differing only in representation, one consumer
+source, same coordinates out, is the same claim with a way to fail it.
+
+The permission in the second bullet exists because a converter writing the source
+format back out wants the stored integers, not coordinates it would immediately
+re-quantise. Note that this permission is where (4)'s guarantee stops being structural
+and becomes a choice: a consumer that takes it has branched on representation
+deliberately, and owns the consequence.
+"""

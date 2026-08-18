@@ -26,52 +26,114 @@ the translation from *level and bounds* to *predicates over the declared columns
 
 let file = VopcFile::open("survey.vopc").await?;         // or ::open_reader(r) for object stores
 
-file.info() -> &VopcInfo                                 // footer only; reads no column
+file.info() -> &VopcInfo
 ```
 
 `VopcInfo` answers what a consumer must know before it can plan: point count, `Bounds` (3-D),
-the level range present, the coordinate representation, the CRS, the declared column names,
-and the encoding profile. All of it comes from the declaration and the footer, so `open` is
-one range request and does not touch a column. That property is worth stating in a test —
-`EVIDENCE.txt` run 38 priced the alternative at twice the query time, because reading three
-`f64` from a column's metadata materialised every column in the file.
+the level range present, the CRS, the declared column names, and the encoding profile. All of it
+comes from the declaration and the footer, so `open` is one range request and does not touch a
+column. That property is worth stating in a test — `EVIDENCE.txt` run 38 priced the alternative
+at twice the query time, because reading three `f64` from a column's metadata materialised every
+column in the file.
+
+Note what `VopcInfo` does *not* report: which coordinate representation the file uses.
+`[[RFC-0001:C-SURFACE]]` 4 obliges one call site to serve both, so exposing the representation
+in the obvious place is how consumers would end up branching on it anyway.
+
+### The primitive is a batch
 
 ```rust
-// ---- the columnar surface: a pre-wired vortex ScanBuilder ----
-
-file.scan()                        -> ScanBuilder        // vortex's own, projection & filter intact
-file.scan_query(&Query)            -> ScanBuilder        // the same, with VOPC's predicates applied
-
-// what VOPC owns, exposed so a caller can compose rather than being boxed in
-file.level_at_most(k)              -> Expression
-file.within(bounds: Bounds)        -> Expression         // axis ranges, in stored units
-file.column(Column::Classification) -> Expression        // declared name -> path
+file.batches(&Query) -> impl Stream<Item = Result<PointBatch>>
 ```
 
-Returning vortex's `ScanBuilder` rather than a bespoke batch type is the deliberate half of
-this design. A caller keeps `with_projection`, `with_filter`, row-range selection and every
-future upstream improvement, and VOPC keeps only the part that needs to know the format.
+A struct-of-arrays batch, and the only unit the API is built around. `[[RFC-0001:C-SURFACE]]`
+1 and 3 oblige this much; why a batch rather than a point is the accompanying architecture
+decision's subject, not this document's.
+
+Asynchrony follows the host rather than being chosen: vortex's scan is async, so this is a
+`Stream`. A blocking wrapper is a later addition if a consumer asks, and must not be built by
+calling `block_on` inside the library — that faults under an async caller.
 
 ```rust
-// ---- the point surface: copc-rs's vocabulary, deliberately ----
+impl PointBatch {
+    fn len(&self) -> usize;
 
-file.points(LodSelection, BoundsSelection) -> impl Iterator<Item = Result<Point>>
+    // escape hatches, so the wrapper is thin enough to abandon
+    fn as_struct(&self) -> &StructArray;                  // vortex's API, zero cost
+    fn to_record_batch(&self) -> Result<RecordBatch>;     // arrow's API
 
-pub enum LodSelection { All, Level(u8), LevelMinMax(u8, u8), Resolution(f64) }
-pub enum BoundsSelection { All, Within(Bounds) }
+    // the one column vortex's own API cannot read correctly unaided
+    fn coords(&self) -> Option<Coords<'_>>;
+}
 ```
 
-Same three names and the same semantics as `copc-rs`, so a consumer swaps one for the other by
-changing a constructor. `Resolution(f64)` maps through the declared root spacing exactly as COPC
-defines it. `Point` is `las::Point`-shaped, so a caller already handling LAS points needs no new
-type.
+Everything except position is an ordinary typed column, so `as_struct()` plus vortex's or
+arrow's own accessors is the whole story for twenty of the twenty-two. Position is the
+exception, and it is where all three documented traps live: the stored width is not the declared
+width, the decode is `fl(fl(raw * scale) + offset)` and not a fused multiply-add, and under one
+representation there is a transform to apply and under the other there is not.
 
-The iterator is a thin adapter over `scan_query`: it pushes the level and bounds predicates,
-projects only the columns the point format needs, and decodes batch-at-a-time. Per-point cost
-is a decode, not an IO.
+`coords()` returns `Option` because a batch from a projected scan need not carry position. Every
+accessor over a projectable column has to admit that or lie about it.
+
+### Coordinates, without leaking the representation
+
+```rust
+pub struct Coords<'a> { /* private */ }                  // opaque, like Cow
+pub struct Axis<'a> { /* private enum inside */ }
+
+impl<'a> Axis<'a> {
+    fn decode_into(&self, out: &mut [f64]);              // THE primitive. Bulk.
+    fn as_f64(&self) -> Option<&'a [f64]>;               // Some iff already f64
+    fn stored(&self) -> Option<(Stored<'a>, Transform)>; // Some iff an integer representation
+}
+```
+
+`Axis` is opaque over a private representation enum, so no caller matches on how the file stores
+coordinates — `[[RFC-0001:C-SURFACE]]` 4's obligation, discharged by construction rather than by
+discipline. The fast paths stay reachable as `Option` probes: `as_f64` is the zero-copy case,
+`stored` is what a converter writing LAS back out wants. That is `Cow`'s shape — one type,
+uniform operations, and a way to ask which case you got when it matters.
+
+**`decode_into` is the primitive and `Axis` deliberately has no `get(i) -> f64`.** A per-element
+accessor would match on the private enum once per element, putting a branch back inside the row
+loop — the same defect as a per-point iterator, one level down. Bulk decode matches once per
+batch, then runs a monomorphic loop, and per-batch dispatch is free: DataFusion boxes its batch
+stream for exactly that reason.
+
+### Rows, within a batch only
+
+```rust
+batch.rows() -> impl Iterator<Item = PointRef<'_>>       // borrows the columns, no transpose
+batch.row(i) -> Option<PointRef<'_>>
+```
+
+Row iteration exists, and it exists *inside* one batch. There is no interface that iterates rows
+across batches, because that is the one that owns a per-row state machine over IO.
+
+A consumer wanting the COPC shape writes the two-level loop:
+
+```rust
+let mut batches = file.batches(&query.level_at_most(3).within(bbox));
+while let Some(batch) = batches.try_next().await? {
+    for p in batch.rows() { /* ... */ }
+}
+```
+
+`PointRef` borrows into the columns rather than materialising a record, so a consumer reading two
+fields reads two fields. `PointRef::to_point() -> las::Point` materialises when something
+genuinely needs an owned LAS record.
 
 ### What is deliberately absent
 
+### What is deliberately absent
+
+- **No `points()` across batches.** `copc-rs`'s `points(LodSelection, BoundsSelection)`
+  vocabulary survives as a *conformance test* — the same point set as `CopcReader` over the same
+  source — and not as a surface. "Swap a constructor" is therefore not literally true, and the
+  migration note says so: a consumer writes the two-level loop above. That is the cost of not
+  making the slow path the discoverable one.
+- **No `Axis::get(i)`.** See above; it is not an omission.
 - **No octree API.** VOPC has no hierarchy to walk — the ordering plus zone statistics do the
   pruning, which is the whole thesis. Exposing a fake node tree would invite consumers to
   reimplement traversal against a file that does not have one.
@@ -102,11 +164,12 @@ reconstitutes all three axes where a range predicate reads two. So what the geom
 the *expression*, not pruning power, and it matters for predicates a box cannot express:
 polygon containment, distance. Nothing here measures those.
 
-**The API hides the choice from a point consumer and exposes it to a columnar one.**
-`points()` and `within()` behave identically under both. `info().coords()` reports which, because
-a caller writing its own `Expression` against `position` needs to know whether the axis is under
-an `ext_storage` or directly on a struct — `stored_axis` is the helper that already does this in
-the benchmark and it belongs in the library.
+**The API hides the choice from every consumer**, which `[[RFC-0001:C-SURFACE]]` 4 now
+requires: `Axis` is opaque, so `within()` and `coords()` behave identically under both and no
+signature mentions a representation. A caller writing its own `Expression` against `position`
+still needs the axis path, which differs — `stored_axis` is the helper that already does this in
+the benchmark and it belongs in the library, as a function rather than as a fact about the file
+that `info()` volunteers.
 
 `Decimal → f64` conversion is checked, not asserted:
 `a_decimal_position_column_converts_to_geoarrow_f64_and_back` compares against exactly what a
@@ -166,11 +229,12 @@ carrying both. `vopc-bench` then depends on `crates/vopc` and keeps only harness
 ## What to build first, and how it is checked
 
 1. `VopcFile::open` + `info()`, with a test that opening issues no column read.
-2. `level_at_most`, `within`, `column` and `scan_query`, checked against the benchmark's
-   existing predicates so the library and the corpus cannot disagree.
-3. `points()`, checked against `CopcReader::points` over the same source for equality of the
-   point set — the acceptance criterion already written on `WI-2026-08-17-001`. This is the
-   test that would have caught `copc-rs`'s own silent-empty-iterator defect, which
+2. `level_at_most`, `within`, `column` and `batches()`, checked against the benchmark's existing
+   predicates so the library and the corpus cannot disagree. `bytes_read`'s counting reader is
+   the instrument `[[RFC-0001:C-SURFACE]]` 1 and 2 ask for, and it already exists.
+3. `PointBatch` with `as_struct`, `to_record_batch` and `coords`, then `rows()`.
+4. The COPC point-set equality check, over the same source. This is the test that would have
+   caught `copc-rs`'s own silent-empty-iterator defect, which
    `docs/upstream/copc-rs-hierarchy-paging.md` records.
-4. The decimal representation behind `info().coords()`, with the conversion round trip already
-   pinned.
+5. `[[RFC-0001:C-SURFACE]]` 4's recompilation test: one consumer source, two files differing
+   only in coordinate representation, same coordinates out.
