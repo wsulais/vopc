@@ -33,6 +33,10 @@ comparison against LAZ is only honest if both files carry the same information.
    - Header fields whose values depend on record order — offsets into waveform or
      extended variable-length payloads — MUST NOT be relied upon after regeneration,
      and a regenerating writer MUST recompute them.
+   - Where the position column uses the fixed-point representation, the offset carried
+     here MUST equal the one declared per [[RFC-0001:C-DECLARE]] 9, axis for axis, and
+     the scale carried here MUST equal the position column's own decimal scale. A
+     writer MUST refuse rather than emit a file in which either disagrees.
 3. A writer MUST verify coordinate recovery for every point before claiming (1), and
    MUST refuse to write the file when any point fails.
    - The check is that recovering the source integer from the stored coordinate by
@@ -45,6 +49,14 @@ comparison against LAZ is only honest if both files carry the same information.
    - A reader that implements no regeneration at all is conforming.
 
 #### Rationale
+
+The agreement obligation in (2) exists because that representation puts the offset in
+two places and neither can be removed. The index layer needs it to interpret a
+coordinate at all and cannot depend on this profile, which is one source among several;
+this profile needs it to regenerate a source record and cannot depend on a coordinate
+having been interpreted. So both carry it, and the only defence against them drifting is
+to oblige the writer that produces both to check. Refusal rather than reconciliation,
+because a file whose two offsets disagree has no fact for a reader to prefer.
 
 Item (1)'s retreat from "byte-for-byte file" to "byte-for-byte record, as a multiset"
 is a correction rather than a weakening: the stronger claim was impossible. LAS point

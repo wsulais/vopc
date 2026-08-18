@@ -19,7 +19,9 @@ to carry nothing that is already carried elsewhere.
 
 Field names, types and array orders below are part of the contract. `bbox` is
 `[min_x, min_y, min_z, max_x, max_y, max_z]`, ordered as the axes are declared, with
-the `z` pair omitted where the position column has no `z`.
+the `z` pair omitted where the position column has no `z`. `crs` and `offsets` are
+`null` under the geometry representation, which carries the first on its column and
+does not need the second; `offsets` is one number per declared axis, in axis order.
 
 ```json
 {
@@ -35,6 +37,9 @@ the `z` pair omitted where the position column has no `z`.
   "morton_column": null,
   "key_precision": 0,
   "level_semantics": "lod",
+  "position_representation": "geometry",
+  "crs": null,
+  "offsets": null,
   "levels": [
     {"level": 0, "rows": 12403, "bbox": [0.01, 0.02, 0.01, 31.98, 31.99, 1.83]},
     {"level": 1, "rows": 95881, "bbox": [0.00, 0.01, 0.01, 31.99, 32.00, 1.83]}
@@ -77,13 +82,46 @@ the `z` pair omitted where the position column has no `z`.
    level k".
 6. The declaration MUST state whether `level` carries level-of-detail or size-tier
    semantics, using `"lod"` or `"size"`, per `C-EXTENT` 3.
-7. The declaration MUST NOT carry a coordinate reference system.
-   - The position column's extension metadata carries it, and a second copy would
-     be a second source of truth.
+7. The declaration MUST NOT carry a coordinate reference system where the position
+   column can carry it itself.
+   - Under the geometry representation of `C-COLUMNS` 3 the column's extension
+     metadata carries it, `crs` MUST be `null`, and a second copy would be a second
+     source of truth.
+   - Under the fixed-point representation the column cannot carry it and `crs` MUST
+     hold it, per (9). This is the sole exception and it exists because the host
+     carries column metadata on extension types only.
 8. A file lacking this segment is not a conforming file, and a reader MUST NOT treat
    it as one.
+9. The declaration MUST state which coordinate representation of `C-COLUMNS` 3 the
+   position column uses, and MUST carry what that representation cannot carry itself.
+   - `position_representation` MUST be `"geometry"` or `"fixed_point"`. A reader
+     encountering any other value MUST treat the declaration as absent.
+   - Where it is `"fixed_point"`, `offsets` MUST hold one number per declared axis, in
+     the axis order of (3), and `crs` MUST hold the coordinate reference system.
+   - Where it is `"geometry"`, both MUST be `null`.
+   - A reader MUST NOT infer the representation from the position column's type
+     instead of reading it here. The two disagreeing is a non-conforming file, and a
+     reader that never reads the declared value cannot detect it.
 
 #### Rationale
+
+Item (9)'s last bullet obliges a reader to read a value it could have inferred, which
+looks like waste and is not. The declaration and the column type are two statements of
+one fact, and this clause elsewhere works hard to avoid exactly that — but here the
+duplication is unavoidable, because a reader must know the representation before it
+plans a query and the column type is not available that early under every access
+pattern. Given that it is unavoidable, the useful thing is to make disagreement
+DETECTABLE, which requires the declared value to be read rather than skipped. A reader
+that infers is not merely taking a shortcut; it is the one reader that cannot notice
+the file is wrong.
+
+Item (7) is now conditional where it was absolute, and the condition is a property of
+the host rather than of this specification: column metadata exists on extension types
+and nowhere else. A fixed-point position column is a plain struct, so it has nowhere to
+put a reference system, and the declaration is the only carrier left. The prohibition
+survives for the case it was written for, and the exception is stated as an exception so
+that a future host offering per-field metadata narrows it back rather than requiring
+this clause to be rethought.
 
 Item (2) is the substance of the declaration and the reason it is *measured* rather
 than derived. The obvious alternative — declare a node capacity and a root extent,

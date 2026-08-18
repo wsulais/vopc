@@ -38,6 +38,8 @@ notes = [
     "Bounds is x/y/z in the FILE's CRS, longitude before latitude, contradicting EPSG's declared order for geographic systems - stated because a Bounds whose meaning depends on the file is ambiguous at every call site. Constructors are in_crs(crs, ...) and in_file_crs(...), with no Default and no public fields, so the unchecked path has to be spelled.",
     "vortex-arrow 0.83 maps EVERY decimal to Arrow Decimal128 whatever the precision - the Decimal32/Decimal64 arms are commented out in dtype.rs:344-353 pending DataFusion support. So Decimal(9,4) is 16 bytes at the Arrow boundary: 48 B/point over three axes against geometry f64's 24. Upstream candidate, gated on DataFusion rather than on vortex.",
     "An extension-typed column crosses the Arrow boundary only through a registered EXPORTER plugin - vortex_geo::initialize registers one for Point, our retired ScaledPoint registered a dtype and none, which is why bin/vortex_diff_rows excludes position. Any future extension type needs the exporter, not just the dtype.",
+    "Q23 did NOT block a renderer prototype: on the geometry representation there is no transform to carry, so Strider can build against the default today. Q23 gated the renderer-OPTIMAL path, which is fixed-point - stored integers are already local to the file offset, so they upload to a vertex buffer as-is where narrowing projected f64 to f32 loses ~3 cm at this corpus's magnitudes, about 300 quantisation steps.",
+    "The Arrow boundary is NOT the renderer's path. ADR-0006 normalises position to f64 on export, which is right for an analytics consumer and wrong for a renderer that wants the integers; Axis::stored() is the renderer's accessor and it is why C-COLUMNS 3 permits the representation at all.",
 ]
 
 [[content.acceptance_criteria]]
@@ -102,5 +104,20 @@ category = "added"
 
 [[content.acceptance_criteria]]
 text = "verifies [[RFC-0001:C-SURFACE]] 6: two files differing only in coordinate representation export the same Arrow schema, and the exported coordinates equal those the coordinate accessor yields value for value"
+status = "pending"
+category = "added"
+
+[[content.acceptance_criteria]]
+text = "verifies [[RFC-0001:C-SURFACE]] 7: in ordered delivery every yielded row precedes in file row order every row yielded after it, and the level column is non-decreasing across a result"
+status = "pending"
+category = "added"
+
+[[content.acceptance_criteria]]
+text = "verifies [[RFC-0001:C-DECLARE]] 9: the declared position representation is read rather than inferred, and a file whose declaration and column type disagree is refused"
+status = "pending"
+category = "added"
+
+[[content.acceptance_criteria]]
+text = "verifies [[RFC-0001:C-COLUMNS]] 3: a fixed-point position column recovers a coordinate as stored * scale + offset, with the scale from the decimal and the offset from the declaration, and a file stating the CRS in both places is refused"
 status = "pending"
 category = "added"

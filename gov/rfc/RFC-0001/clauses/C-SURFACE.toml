@@ -63,6 +63,17 @@ sees them, which is the failure this clause prevents.
    - Where the file states a coordinate reference system, the export MUST carry it on
      the position column rather than beside it.
 
+7. A conforming reader MUST offer delivery in ascending file row order, and MAY offer
+   delivery in another order in addition.
+   - In ordered delivery, every row a reader yields MUST precede in file row order
+     every row it yields afterwards.
+   - Under `C-ORDER` 1 that makes the level column non-decreasing across a result, so a
+     consumer may act on a coarse prefix without reading the rest. That property is
+     what stands in for a hierarchy traversal, and it is the reason ordering is
+     obliged rather than left to a host.
+   - Where a reader offers both, the order in force MUST be selectable per query and
+     MUST be reportable, so a consumer cannot mistake one for the other.
+
 #### Rationale
 
 Item (1)'s second bullet is what makes the obligation more than a naming exercise. An
@@ -115,6 +126,20 @@ The third bullet of (6) is the one place a reference system has an unambiguous h
 Arrow carries per-field metadata, so an exported column can state its own system.
 Nothing in this specification obliges the host's own type system to offer the
 equivalent, and a reader is not excused from (5) by the host's inability to.
+
+Item (7) obliges an ordering that the reference host already provides, which is
+precisely why it is written down: a guarantee that holds by accident is not a guarantee,
+and the one consumer that depends on it most — anything refining a display as data
+arrives — would be depending on a host's current behaviour rather than on this
+specification. `C-ORDER` 1 makes the file coarse-first; without (7) nothing carries that
+property through to the consumer, and the format's central claim against a hierarchical
+one would rest on an implementation detail.
+
+Unordered delivery is permitted rather than forbidden because it is genuinely better for
+the other kind of consumer: a reader free to yield whichever batch finishes first avoids
+head-of-line blocking on a bulk scan. What (7) refuses is the ambiguity, which is why
+the third bullet obliges the order in force to be reportable. A consumer that cannot
+tell which it is getting has neither guarantee.
 
 Item (4) is what keeps a coordinate representation an encoding decision rather than a
 consumer-visible one. Without it, every consumer branches on representation and a file

@@ -21,15 +21,23 @@ a key stored on every row is a key paid for on every row.
 2. The level column MUST be stored even though it is derivable from position.
    - Its per-zone minima and maxima are what make a level selection prune, and a
      derived value would have no statistics to prune against.
-3. Position MUST be stored in the host's geometry extension type rather than in
-   columns defined by this specification.
+3. Position MUST be stored either in the host's geometry extension type or as a
+   fixed-point column of this specification's `coordinate representation`, and the
+   file MUST declare which per `C-DECLARE` 9.
    - The coordinate storage MUST be the separated encoding — one field per axis — and
-     MUST NOT be an interleaved or opaque binary encoding.
-   - The coordinate reference system MUST be carried in that column's extension
-     metadata, and MUST NOT be restated in the declaration.
+     MUST NOT be an interleaved or opaque binary encoding, under either
+     representation.
+   - The geometry representation MUST carry its coordinate reference system in the
+     column's own extension metadata. The fixed-point representation has no such
+     metadata and MUST carry it in the declaration per `C-DECLARE` 9. A file MUST NOT
+     state it in both.
+   - The fixed-point representation MUST store each axis as a decimal whose scale is
+     the axis's quantisation step, and MUST declare a per-axis offset per
+     `C-DECLARE` 9 such that a coordinate is recovered as `stored * scale + offset`.
+     The scale MUST NOT be restated in the declaration; it is the decimal's own.
    - A conforming file MUST permit a projection that reads the ordering columns
      without reading the position column, and one that reads the position column
-     without reading the ordering columns.
+     without reading the ordering columns, under either representation.
 4. The names of the level column, the position column and the Morton column where one
    is present MUST be declared per `C-DECLARE` 4 rather than fixed by this
    specification.
@@ -91,7 +99,29 @@ mechanism — and it costs almost nothing, measuring 2,820 bytes for 5.6 million
 because sorted rows make it a short run per level. An obligation that is both used and
 free needs no relaxation.
 
-Item (3) is a deliberate refusal to invent. The separated-encoding requirement is what
+Item (3) permits two representations and fixes neither as better, which needs saying
+because a specification that permits two of anything invites the reader to ask which is
+meant. The geometry representation is what a file gets by default and the one every
+geospatial consumer already reads; the fixed-point one exists because storing the
+integers a source format already held is materially smaller, and because a consumer
+that renders rather than analyses wants those integers rather than coordinates derived
+from them. Which to write, and what the difference costs on either side, is a
+comparative question argued in the accompanying architecture decision rather than here.
+
+What (3) does insist on is that the choice be DECLARED and that the reference system
+have exactly one home under each representation. The geometry type has column metadata
+and uses it; a decimal column has none, because the host's type system carries metadata
+on extension types only, so the declaration is the only carrier available. Permitting
+both simultaneously would restore the second-source-of-truth problem `C-DECLARE` 7 was
+written to prevent, which is why the third bullet forbids it rather than resolving a
+disagreement.
+
+The scale is excluded from the declaration for the same reason. A decimal states its
+own scale as part of its type, so declaring it again would create a pair that can
+disagree with nothing to arbitrate between them. The offset has no such home, and that
+asymmetry is the whole reason the declaration is involved at all.
+
+Item (3) is also a deliberate refusal to invent. The separated-encoding requirement is what
 makes the arrangement worth having: an interleaved or binary-blob geometry would
 restore the whole-record decode cost that choosing a columnar host was meant to
 eliminate. Why composing on the host's geometry type is preferable to defining a
