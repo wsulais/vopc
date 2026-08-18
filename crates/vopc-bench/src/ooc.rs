@@ -97,7 +97,7 @@ pub fn ingest(
     bits: (u8, u8, u8),
     node_capacity: usize,
     encodings: arm3::Encodings,
-    scaled: bool,
+    repr: crate::arms::vortex::CoordRepr,
 ) -> anyhow::Result<Ingested> {
     std::fs::create_dir_all(scratch)?;
 
@@ -274,14 +274,14 @@ pub fn ingest(
             pending_levels.extend(std::iter::repeat_n(*l, ordered.len()));
             pending.append(&ordered);
             while pending.len() >= EMIT_ROWS {
-                emitted += flush(&tx, &mut pending, &mut pending_levels, EMIT_ROWS, scaled)?;
+                emitted += flush(&tx, &mut pending, &mut pending_levels, EMIT_ROWS, repr)?;
             }
         }
         drop(r);
         std::fs::remove_file(&p).ok();
     }
     let rest = pending.len();
-    emitted += flush(&tx, &mut pending, &mut pending_levels, rest, scaled)?;
+    emitted += flush(&tx, &mut pending, &mut pending_levels, rest, repr)?;
     drop(tx);
     writer
         .join()
@@ -302,7 +302,7 @@ fn flush(
     pending: &mut Columns,
     levels: &mut Vec<u8>,
     take: usize,
-    scaled: bool,
+    repr: crate::arms::vortex::CoordRepr,
 ) -> anyhow::Result<u64> {
     if take == 0 || pending.is_empty() {
         return Ok(0);
@@ -318,7 +318,7 @@ fn flush(
     *pending = pending.reorder(&tail);
     levels.drain(..take);
 
-    let array = arm3::table_with_levels(&chunk, &chunk_levels, scaled)?;
+    let array = arm3::table_with_levels(&chunk, &chunk_levels, repr)?;
     tx.send(array).map_err(|_| anyhow::anyhow!("writer stopped early"))?;
     Ok(take as u64)
 }

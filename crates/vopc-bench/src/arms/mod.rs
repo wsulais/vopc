@@ -13,6 +13,8 @@ pub mod copc;
 pub mod laz;
 pub mod parquet;
 pub mod vopc;
+
+use crate::arms::vortex::CoordRepr as vopc_repr;
 pub mod vortex;
 
 use std::path::Path;
@@ -113,34 +115,35 @@ pub fn registry() -> Vec<Box<dyn Arm>> {
         //   4a-*-pco               as above             Pco
         Box::new(vopc::VopcArm::default()),
         Box::new(vopc::VopcArm::with_scaled_coords()),
+        Box::new(vopc::VopcArm::with_decimal_coords()),
         Box::new(vopc::VopcArm::with_hilbert()),
         Box::new(vopc::VopcArm::matrix(
             "4a-f64-hilbert",
-            false,
+            vopc_repr::GeoF64,
             crate::morton::CurveKind::Hilbert,
             vortex::Encodings::Default,
         )),
         Box::new(vopc::VopcArm::matrix(
             "4a-pco",
-            false,
+            vopc_repr::GeoF64,
             crate::morton::CurveKind::Morton,
             vortex::Encodings::Pco,
         )),
         Box::new(vopc::VopcArm::matrix(
             "4a-int-pco",
-            true,
+            vopc_repr::ScaledI32,
             crate::morton::CurveKind::Morton,
             vortex::Encodings::Pco,
         )),
         Box::new(vopc::VopcArm::matrix(
             "4a-hilbert-pco",
-            true,
+            vopc_repr::ScaledI32,
             crate::morton::CurveKind::Hilbert,
             vortex::Encodings::Pco,
         )),
         Box::new(vopc::VopcArm::matrix(
             "4a-f64-hilbert-pco",
-            false,
+            vopc_repr::GeoF64,
             crate::morton::CurveKind::Hilbert,
             vortex::Encodings::Pco,
         )),

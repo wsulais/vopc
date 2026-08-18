@@ -4371,3 +4371,74 @@ STILL NOT MEASURED
     does mean the curve columns in runs 56 and 57 sit on a tile where ordering is marginal.
     The representation comparisons are within-tile and unaffected; do not quote this tile's
     curve deltas as an ordering result.
+
+
+Run 58 — 2026-08-18 — the decimal arm queries, and what it costs
+----------------------------------------------------------------
+
+Runs 56 and 57 settled size, losslessness and interop. This is the query side, which those
+runs explicitly left open: a window filters on coordinates, so the representation reaches
+the predicate.
+
+THE ARM. `4a-decimal-coords`, beside `4a-int-coords` and the f64 arms. Position is a PLAIN
+`Struct<x, y, z>` of `Decimal(18, s)` — no extension type, so spatial pruning comes from the
+per-axis zone maps rather than a geometry aabb. The `(scale, offset)` pair travels in a file
+METADATA SEGMENT, read with `include_metadata()` from the footer, never from a column; run 38
+priced fetching it the other way. `decimal_coordinates_carry_the_same_points_as_f64_ones`
+asserts the arm agrees with LAZ and with the integer arm on the same window and band.
+
+A CONFOUND, FOUND AND REMOVED BEFORE QUOTING ANY NUMBER
+
+    The first version of the read path collected the unscaled values into a `Vec<i64>` per
+    chunk, where the integer arm reads `as_slice::<i32>()` in place. It measured that
+    allocation: `window_lod` +18%, which fell to +7.4% once the count was monomorphised per
+    width and read straight from the buffer. The same trap as run 38, in a new place.
+
+    `decode_decimal_axis` was likewise going through an intermediate `Vec<i64>` — two
+    allocations against `decode_axis`'s one — and now dispatches once and maps directly.
+
+    Both decode paths compute `fl(fl(raw * scale) + offset)`, NOT a fused multiply-add. A
+    LAS reader rounds twice and the suite asserts bit-exactness against it; a `mul_add`
+    rounds once and silently would not reproduce it. That mistake was made and reverted here.
+
+QUERY TIME, median of 5, warm cache, aerial tile
+
+        case                     4a-int   4a-decimal   delta    4a-f64-hilbert
+        full_scan              34.610ms     33.749ms   -2.5%          40.083ms
+        window_lod              3.646ms      3.915ms   +7.4%           2.908ms
+        height_band_z           6.193ms      6.276ms   +1.3%           6.054ms
+        lod_refine              9.259ms     10.514ms  +13.6%           8.975ms
+        classification_ground   4.120ms      4.082ms   -0.9%           3.206ms
+        verticality             5.444ms      5.473ms   +0.5%           5.517ms
+        tree_id_histogram      40.579ms     40.391ms   -0.5%          40.068ms
+
+    THE CONTROL IS THE LAST THREE ROWS. `classification_ground`, `verticality` and
+    `tree_id_histogram` never touch a coordinate, and they land within 1% — so the arms are
+    otherwise identical and 1% is this harness's noise. A delta larger than that on a
+    coordinate case is the representation.
+
+    `window_only` reported 14 of 15 arms and is omitted rather than mis-aligned.
+
+WHAT IT COSTS
+
+    Bulk reads do not care: `full_scan` is 2.5% FASTER as a decimal, consistent with runs 56
+    and 57's size result. The window-shaped cases pay: +7.4% on `window_lod` and +13.6% on
+    `lod_refine`, both of which project x and y per chunk under a level filter.
+
+    HYPOTHESIS, NOT MEASURED: the residual is the per-chunk cost of canonicalising
+    `DecimalBytePartsArray` to a `DecimalArray`, which is more work than unwrapping a
+    bit-packed `i32` to a `PrimitiveArray`. That would be a fixed cost per chunk, so it would
+    grow as chunks get smaller and shrink as they get larger — testable by sweeping
+    `chunk_rows` and watching whether the delta tracks chunk count. Do not assert it before
+    that is done.
+
+    Also unverified: whether losing the geometry aabb costs pruning. The window cases still
+    prune on per-axis zone maps and the counts agree, but nothing here isolates how MUCH is
+    pruned, only how long it takes.
+
+WHERE THIS LEAVES THE REPRESENTATION
+
+    Decimal keeps the integer representation's bytes and losslessness, drops the extension
+    type and its registration, and costs 7-14% on windowed queries as implemented. That is a
+    real price against `io.geovortex.point.scaled`, not the free swap runs 56 and 57 implied,
+    and it is the number the API decision has to be made against.

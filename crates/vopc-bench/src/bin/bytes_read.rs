@@ -29,6 +29,7 @@ use vopc_bench::HEIGHT_BAND;
 use vopc_bench::arm::Arm;
 use vopc_bench::arm::Artifact;
 use vopc_bench::arms::vopc::VopcArm;
+use vopc_bench::arms::vortex::CoordRepr;
 use vopc_bench::arms::vortex as arm3;
 use vopc_bench::centred_window;
 use vopc_bench::measure::Inputs;
@@ -182,19 +183,19 @@ fn main() -> anyhow::Result<()> {
         Ok("i32-hilbert") => VopcArm::with_hilbert(),
         Ok("f64-hilbert") => VopcArm::matrix(
             "4a-f64-hilbert",
-            false,
+            CoordRepr::GeoF64,
             vopc_bench::morton::CurveKind::Hilbert,
             vopc_bench::arms::vortex::Encodings::Default,
         ),
         Ok("i32-hilbert-pco") => VopcArm::matrix(
             "4a-hilbert-pco",
-            true,
+            CoordRepr::ScaledI32,
             vopc_bench::morton::CurveKind::Hilbert,
             vopc_bench::arms::vortex::Encodings::Pco,
         ),
         Ok("i32-morton-pco") => VopcArm::matrix(
             "4a-int-pco",
-            true,
+            CoordRepr::ScaledI32,
             vopc_bench::morton::CurveKind::Morton,
             vopc_bench::arms::vortex::Encodings::Pco,
         ),

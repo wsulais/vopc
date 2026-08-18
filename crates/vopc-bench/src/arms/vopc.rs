@@ -78,7 +78,7 @@ pub struct VopcArm {
     /// real survey data. What it forfeits is `GeometryAabb` and therefore
     /// `GeoIntersectsPrune`; for a point column the per-axis `min`/`max` the shred already
     /// produces is the same box, and run 18 measured it as the faster of the two.
-    pub scaled_coords: bool,
+    pub coords: arm3::CoordRepr,
     /// Which space-filling curve orders the cells.
     ///
     /// Z-order jumps the full width of the cube whenever a high-order bit flips; Hilbert's
@@ -109,7 +109,7 @@ impl Default for VopcArm {
             name: "4a-ordering-only",
             bits: MATCHED_BITS,
             duplicate_axes: false,
-            scaled_coords: false,
+            coords: arm3::CoordRepr::GeoF64,
             curve: crate::morton::CurveKind::Morton,
             cell_level: None,
             encodings: arm3::encodings(),
@@ -127,11 +127,26 @@ impl VopcArm {
     /// The same ordering with coordinates stored as LAS's scaled integers.
     #[must_use]
     pub fn with_scaled_coords() -> Self {
-        Self { scaled_coords: true, name: "4a-int-coords", ..Self::default() }
+        Self { coords: arm3::CoordRepr::ScaledI32, name: "4a-int-coords", ..Self::default() }
     }
 
     /// The integer-coordinate arm ordered by a Hilbert curve instead of Z-order.
     ///
+    /// The same ordering with coordinates as `Decimal(18, s)` and no extension type.
+    ///
+    /// Run 56 and 57: the bytes match the integer representation, the round trip is exact,
+    /// and a consumer registers nothing. What is unpriced is query behaviour, which is what
+    /// this arm exists to measure — the position column is a plain struct, so spatial pruning
+    /// comes from per-axis zone maps rather than a geometry aabb.
+    #[must_use]
+    pub fn with_decimal_coords() -> Self {
+        Self {
+            coords: arm3::CoordRepr::Decimal,
+            name: "4a-decimal-coords",
+            ..Self::default()
+        }
+    }
+
     /// Built on `with_scaled_coords`, so this is i32+Hilbert. Kept under its original name
     /// because every measurement before run 44 used it.
     #[must_use]
@@ -156,11 +171,11 @@ impl VopcArm {
     #[must_use]
     pub fn matrix(
         name: &'static str,
-        scaled_coords: bool,
+        coords: arm3::CoordRepr,
         curve: crate::morton::CurveKind,
         encodings: arm3::Encodings,
     ) -> Self {
-        Self { name, scaled_coords, curve, encodings, ..Self::default() }
+        Self { name, coords, curve, encodings, ..Self::default() }
     }
 
     /// The same ordering carrying a full-precision Morton column.
@@ -245,7 +260,7 @@ impl Arm for VopcArm {
             arm3::table_with(
                 &sorted.columns,
                 Some((level_col, morton_col)),
-                self.scaled_coords,
+                self.coords,
             )?,
             self.chunk_rows,
         )?;
@@ -255,9 +270,18 @@ impl Arm for VopcArm {
         let rt = arm3::runtime()?;
         let mut bytes = ByteBufferMut::empty();
         rt.block_on(async {
-            arm3::write_options_with(&session, self.encodings)
-                .write(&mut bytes, array.to_array_stream())
-                .await
+            let mut opts = arm3::write_options_with(&session, self.encodings);
+            // A decimal carries its scale in the dtype but not its offset, so the transform
+            // travels in a metadata segment — read from the footer, never from a column.
+            if self.coords == arm3::CoordRepr::Decimal {
+                opts = opts.with_metadata_segment(
+                    arm3::TRANSFORM_KEY,
+                    ::vortex::buffer::ByteBuffer::copy_from(arm3::encode_transform(
+                        sorted.columns.transforms,
+                    )),
+                );
+            }
+            opts.write(&mut bytes, array.to_array_stream()).await
         })
         .context("writing VOPC file")?;
         std::fs::write(&path, bytes.as_slice())
@@ -277,7 +301,14 @@ impl Arm for VopcArm {
         let mut ctx = session.create_execution_ctx();
         let table = VopcArm::scan_table(artifact, &mut ctx)?;
 
-        let (x, y, z) = arm3::position_axes(&table, &mut ctx)?;
+        // A decimal states its scale but not its offset, so the pair comes from the file's
+        // metadata segment rather than from the column's dtype.
+        let supplied = if self.coords == arm3::CoordRepr::Decimal {
+            Some(arm3::decimal_transform_of(artifact)?)
+        } else {
+            None
+        };
+        let (x, y, z) = arm3::position_axes_with(&table, &mut ctx, supplied)?;
         let levels = arm3::field(&table, "level")
             .context("no level column")?
             .execute::<PrimitiveArray>(&mut ctx)?
@@ -452,22 +483,38 @@ impl Arm for VopcArm {
             // patch the expression is still legal and still correct, but all three axes
             // arrive from one leaf column: that difference is what this case prices.
             QueryCase::HeightBandZ => {
-                let z_axis = get_item("z", ext_storage(get_item("position", root())));
+                // A decimal position column is a plain struct, so the axis is projected
+                // directly; only an extension needs unwrapping first.
+                let z_axis = if self.coords == arm3::CoordRepr::Decimal {
+                    get_item("z", get_item("position", root()))
+                } else {
+                    get_item("z", ext_storage(get_item("position", root())))
+                };
                 let in_band = |v: f64| v >= HEIGHT_BAND.0 && v <= HEIGHT_BAND.1;
                 // An integral axis arrives as the stored counts; the transform that turns
                 // them back into metres lives on the column's dtype, not here. That
                 // transform must allocate, so the scaled arm pays for a buffer the f64
                 // arm does not.
-                let transform = if self.scaled_coords {
-                    Some(self.axis_transform(artifact)?)
-                } else {
-                    None
+                let transform = match self.coords {
+                    arm3::CoordRepr::ScaledI32 => Some(self.axis_transform(artifact)?),
+                    arm3::CoordRepr::Decimal => Some(arm3::decimal_transform_of(artifact)?),
+                    arm3::CoordRepr::GeoF64 => None,
                 };
                 // Folded chunk by chunk rather than materialised. Counting over one
                 // canonical 141 MB buffer measured the allocation, not the format — and
                 // the Parquet arm this is compared against decodes a batch, counts it,
                 // and drops it. See EVIDENCE.txt run 35.
+                let decimal = self.coords == arm3::CoordRepr::Decimal;
                 arm3::VortexArm::scan_fold(artifact, Some(z_axis), None, 0u64, |acc, chunk, ctx| {
+                    if decimal {
+                        let d = chunk.execute::<::vortex::array::arrays::DecimalArray>(ctx)?;
+                        let t = transform.context("decimal column carries no transform")?;
+                        return Ok(acc
+                            + arm3::decode_decimal_axis(&d, t[2])
+                                .into_iter()
+                                .filter(|v| in_band(*v))
+                                .count() as u64);
+                    }
                     let p = chunk.execute::<PrimitiveArray>(ctx)?;
                     Ok(acc
                         + match transform {
@@ -547,9 +594,56 @@ fn count_in_window(
     filter: Option<::vortex::array::expr::Expression>,
     window: Window,
 ) -> anyhow::Result<u64> {
+    // One footer read, outside the fold: a decimal states its scale but not its offset, and
+    // fetching the pair per chunk is the mistake run 38 priced.
+    let supplied = arm3::decimal_transform_of(artifact).ok();
     arm3::VortexArm::scan_fold(artifact, projection, filter, 0u64, |acc, chunk, ctx| {
         let transform = arm3::position_transform(&chunk);
         let storage = arm3::position_storage(chunk, ctx)?;
+        // A decimal axis holds the same counts an i32 axis does, one width wider.
+        if arm3::field(&storage, "x").is_some_and(|f| f.dtype().is_decimal()) {
+            use ::vortex::array::dtype::DecimalType;
+            let t = supplied.context("decimal position column carries no transform")?;
+            let d = |n: &str, ctx: &mut ::vortex::array::ExecutionCtx| {
+                arm3::field(&storage, n)
+                    .with_context(|| format!("no {n}"))
+                    .and_then(|f| Ok(f.execute::<::vortex::array::arrays::DecimalArray>(ctx)?))
+            };
+            let (dx, dy) = (d("x", ctx)?, d("y", ctx)?);
+            anyhow::ensure!(
+                dx.values_type() == dy.values_type(),
+                "x and y narrowed to different widths, {:?} and {:?}",
+                dx.values_type(),
+                dy.values_type()
+            );
+            let ((sx, ox), (sy, oy)) = (t[0], t[1]);
+            // Monomorphised per width and read straight from the buffer. Collecting the
+            // values into a common type first would measure that allocation rather than the
+            // representation — the i32 arm this is compared against reads its slice in
+            // place, and run 38 is what happens when the two are not matched.
+            macro_rules! count_at {
+                ($ty:ty) => {{
+                    let (bx, by) = (dx.buffer::<$ty>(), dy.buffer::<$ty>());
+                    let (xs, ys) = (bx.as_slice(), by.as_slice());
+                    (0..xs.len())
+                        .filter(|i| {
+                            window.contains(
+                                (xs[*i] as f64).mul_add(sx, ox),
+                                (ys[*i] as f64).mul_add(sy, oy),
+                            )
+                        })
+                        .count()
+                }};
+            }
+            let hits = match dx.values_type() {
+                DecimalType::I8 => count_at!(i8),
+                DecimalType::I16 => count_at!(i16),
+                DecimalType::I32 => count_at!(i32),
+                DecimalType::I64 => count_at!(i64),
+                other => anyhow::bail!("decimal values_type {other:?} is not a coordinate width"),
+            };
+            return Ok(acc + hits as u64);
+        }
         let axis = |n: &str, ctx: &mut ::vortex::array::ExecutionCtx| {
             arm3::field(&storage, n)
                 .with_context(|| format!("no {n}"))

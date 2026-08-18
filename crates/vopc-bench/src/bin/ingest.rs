@@ -173,23 +173,26 @@ fn vortex(src: &Path, dir: &Path, batch_rows: u64) -> anyhow::Result<(PathBuf, u
 /// [`vopc_bench::ooc`].
 fn vopc(src: &Path, dir: &Path, name: &str) -> anyhow::Result<(PathBuf, u64)> {
     use vopc_bench::arms::vortex::Encodings;
+    use vopc_bench::arms::vortex::CoordRepr;
     use vopc_bench::morton::CurveKind;
 
     // The matrix, spelled out rather than parsed, so an unknown name is refused instead of
     // silently becoming the default configuration.
-    let (curve, scaled, enc) = match name {
-        "4a-ordering-only" => (CurveKind::Morton, false, Encodings::Default),
-        "4a-int-coords" => (CurveKind::Morton, true, Encodings::Default),
-        "4a-hilbert" => (CurveKind::Hilbert, true, Encodings::Default),
-        "4a-f64-hilbert" => (CurveKind::Hilbert, false, Encodings::Default),
-        "4a-pco" => (CurveKind::Morton, false, Encodings::Pco),
-        "4a-int-pco" => (CurveKind::Morton, true, Encodings::Pco),
-        "4a-hilbert-pco" => (CurveKind::Hilbert, true, Encodings::Pco),
-        "4a-f64-hilbert-pco" => (CurveKind::Hilbert, false, Encodings::Pco),
+    let (curve, repr, enc) = match name {
+        "4a-ordering-only" => (CurveKind::Morton, CoordRepr::GeoF64, Encodings::Default),
+        "4a-int-coords" => (CurveKind::Morton, CoordRepr::ScaledI32, Encodings::Default),
+        "4a-hilbert" => (CurveKind::Hilbert, CoordRepr::ScaledI32, Encodings::Default),
+        "4a-f64-hilbert" => (CurveKind::Hilbert, CoordRepr::GeoF64, Encodings::Default),
+        "4a-pco" => (CurveKind::Morton, CoordRepr::GeoF64, Encodings::Pco),
+        "4a-int-pco" => (CurveKind::Morton, CoordRepr::ScaledI32, Encodings::Pco),
+        "4a-hilbert-pco" => (CurveKind::Hilbert, CoordRepr::ScaledI32, Encodings::Pco),
+        "4a-f64-hilbert-pco" => (CurveKind::Hilbert, CoordRepr::GeoF64, Encodings::Pco),
+        "4a-decimal-coords" => (CurveKind::Morton, CoordRepr::Decimal, Encodings::Default),
+        "4a-decimal-pco" => (CurveKind::Morton, CoordRepr::Decimal, Encodings::Pco),
         other => anyhow::bail!(
             "arm {other} has no out-of-core path. Supported: the flat arms 2-parquet and \
              3-vortex, and the ordered arms 4a-ordering-only, 4a-int-coords, 4a-hilbert, \
-             4a-f64-hilbert and each of their -pco forms."
+             4a-f64-hilbert, 4a-decimal-coords and each of their -pco forms."
         ),
     };
 
@@ -203,7 +206,7 @@ fn vopc(src: &Path, dir: &Path, name: &str) -> anyhow::Result<(PathBuf, u64)> {
         vopc_bench::vopc::MATCHED_BITS,
         vopc_bench::vopc::MATCHED_NODE_CAPACITY,
         enc,
-        scaled,
+        repr,
     )?;
     std::fs::remove_dir_all(&scratch).ok();
     Ok((path, out.points))

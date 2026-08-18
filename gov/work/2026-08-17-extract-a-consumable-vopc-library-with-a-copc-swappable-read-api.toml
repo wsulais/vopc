@@ -20,6 +20,9 @@ notes = [
     "Pushdown on a decimal column is unmeasured. Run 46 measured integer-coordinate pushdown for i32 only, so verify filters push down before treating the representation as settled.",
     "Declare Decimal(18, s) always; do not select a width from the observed range. Run 57: the wider declaration is 0.2-3.4% SMALLER in all six pairings, and narrowing happens inside compression on the values, where a writer cannot help. 18 also clears LAS ten-digit raw values that Decimal32 cannot hold.",
     "Losslessness is checked, not assumed: a_decimal_position_column_round_trips_bit_for_bit asserts the unscaled integers, the scale, and raw*scale+offset against the source f64 bit-for-bit, under both default and Pco encodings.",
+    "Decimal coordinates are not a free swap: run 58 measures +7.4% on window_lod and +13.6% on lod_refine against io.geovortex.point.scaled, with non-coordinate cases within 1% as a control. full_scan is 2.5% faster. Decide the API against those numbers, not against runs 56-57 alone.",
+    "A decimal read must switch on values_type, not on declared precision: DecimalScheme narrows before compressing, so Decimal(18, s) comes back as values_type I32 or narrower. Assuming the declared width panics.",
+    "Do not collect decimal values into a common integer type on a hot path, and do not use mul_add when decoding: a LAS reader computes fl(fl(raw*scale)+offset) and the suite asserts bit-exactness against it.",
 ]
 
 [[content.acceptance_criteria]]

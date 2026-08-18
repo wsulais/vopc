@@ -144,16 +144,80 @@ fn extra_col(v: &ExtraValues) -> ArrayRef {
     }
 }
 
-/// The `vortex.geo.point` column: `Struct<x, y, z>` of non-nullable `f64` tagged with the
-/// geometry extension type.
+/// How an arm stores the three coordinate axes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum CoordRepr {
+    /// `vortex.geo.point` over `Struct<x, y, z>` of `f64` — GeoArrow's mandate.
+    #[default]
+    GeoF64,
+    /// `io.geovortex.point.scaled` over `Struct<x, y, z>` of `i32`, the transform in the
+    /// extension's metadata.
+    ScaledI32,
+    /// A plain `Struct<x, y, z>` of `Decimal(18, s)` — LAS's integers with the scale in the
+    /// dtype and no extension type at all.
+    ///
+    /// The offset has no home in a decimal (run 56), so it travels in a file metadata
+    /// segment, which is where a preserved LAS header belongs and, critically, is read from
+    /// the footer rather than from a column — the mistake run 38 priced.
+    Decimal,
+}
+
+/// The metadata-segment key carrying `(scale, offset)` per axis for [`CoordRepr::Decimal`].
+pub const TRANSFORM_KEY: &str = "io.geovortex.position.transform";
+
+/// Serialise three `(scale, offset)` pairs for the metadata segment.
+#[must_use]
+pub fn encode_transform(axes: [(f64, f64); 3]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(48);
+    for (scale, offset) in axes {
+        out.extend_from_slice(&scale.to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+    }
+    out
+}
+
+/// Read three `(scale, offset)` pairs back.
+pub fn decode_transform(bytes: &[u8]) -> anyhow::Result<[(f64, f64); 3]> {
+    anyhow::ensure!(bytes.len() == 48, "transform segment is {} bytes, want 48", bytes.len());
+    let f = |o: usize| f64::from_le_bytes(bytes[o..o + 8].try_into().expect("8 bytes"));
+    Ok([(f(0), f(8)), (f(16), f(24)), (f(32), f(40))])
+}
+
+/// The decimal scale for a LAS header scale, which must be a power of ten.
+pub fn decimal_scale(las_scale: f64) -> anyhow::Result<i8> {
+    (0i8..=18)
+        .find(|s| (10f64.powi(-i32::from(*s)) - las_scale).abs() <= las_scale * 1e-12)
+        .with_context(|| format!("LAS scale {las_scale} is not a power of ten"))
+}
+
+/// The position column in `repr`.
 ///
-/// The tag is kept unconditionally. Shredding happens in the layout writer — see
-/// `vendor/vortex-layout` and `docs/upstream/extension-struct-shredding.md` — so the column
-/// is stored one buffer per axis *and* still reads back as `vortex.geo.point`. Dropping the
-/// tag to get the same layout would forfeit `GeometryAabb` and the spatial prune rules,
-/// which is the trade `[[RFC-0001:C-COLUMNS]]` 3 already rejected.
-fn position_column(c: &Columns, scaled: bool) -> anyhow::Result<ArrayRef> {
-    if scaled {
+/// For `GeoF64` the geometry tag is kept unconditionally: shredding happens in the layout
+/// writer — see `docs/upstream/extension-struct-shredding.md` — so the column is stored one
+/// buffer per axis *and* still reads back as `vortex.geo.point`. Dropping the tag to get the
+/// same layout would forfeit `GeometryAabb` and the spatial prune rules, the trade
+/// `[[RFC-0001:C-COLUMNS]]` 3 already rejected. `Decimal` forfeits them by construction and
+/// leans on per-axis zone maps instead, which is what the query cases price.
+fn position_column(c: &Columns, repr: CoordRepr) -> anyhow::Result<ArrayRef> {
+    if repr == CoordRepr::Decimal {
+        let axis = |i: usize| -> anyhow::Result<ArrayRef> {
+            let scale = decimal_scale(c.transforms[i].0)?;
+            let raw: Vec<i64> = c.raw_axis(i)?.into_iter().map(i64::from).collect();
+            Ok(::vortex::array::arrays::DecimalArray::new(
+                Buffer::copy_from(&raw),
+                ::vortex::array::dtype::DecimalDType::try_new(18, scale)?,
+                Validity::NonNullable,
+            )
+            .into_array())
+        };
+        // A plain struct: no extension, so a consumer needs to register nothing, and the
+        // per-axis zone maps take over the spatial pruning a geometry aabb would have done.
+        return Ok(StructArray::from_fields(
+            [("x", axis(0)?), ("y", axis(1)?), ("z", axis(2)?)].as_slice(),
+        )?
+        .into_array());
+    }
+    if repr == CoordRepr::ScaledI32 {
         let axis = |i: usize| -> anyhow::Result<ArrayRef> {
             let raw = c.raw_axis(i)?;
             Ok(PrimitiveArray::new(Buffer::copy_from(&raw), Validity::NonNullable).into_array())
@@ -182,7 +246,7 @@ pub fn table(
     c: &Columns,
     ordering: Option<(ArrayRef, Option<ArrayRef>)>,
 ) -> anyhow::Result<ArrayRef> {
-    table_with(c, ordering, false)
+    table_with(c, ordering, CoordRepr::GeoF64)
 }
 
 /// [`table`], choosing how `position` is represented.
@@ -193,7 +257,7 @@ pub fn table(
 pub fn table_with(
     c: &Columns,
     ordering: Option<(ArrayRef, Option<ArrayRef>)>,
-    scaled: bool,
+    repr: CoordRepr,
 ) -> anyhow::Result<ArrayRef> {
     let returns = StructArray::from_fields(
         [
@@ -227,7 +291,7 @@ pub fn table_with(
     let scan = StructArray::from_fields(scan_fields.as_slice())?.into_array();
 
     let mut owned: Vec<(String, ArrayRef)> = vec![
-        ("position".into(), position_column(c, scaled)?),
+        ("position".into(), position_column(c, repr)?),
         ("intensity".into(), prim!(&c.intensity)),
         ("returns".into(), returns),
         ("classification".into(), prim!(&c.classification)),
@@ -770,14 +834,14 @@ pub fn write_stream_with(
 pub fn table_with_levels(
     c: &Columns,
     levels: &[u8],
-    scaled: bool,
+    repr: CoordRepr,
 ) -> anyhow::Result<ArrayRef> {
     let level = ::vortex::array::arrays::PrimitiveArray::new(
         Buffer::copy_from(levels),
         Validity::NonNullable,
     )
     .into_array();
-    table_with(c, Some((level, None)), scaled)
+    table_with(c, Some((level, None)), repr)
 }
 
 /// An optional column by name; absent columns yield `None` rather than an error, so a
@@ -888,6 +952,62 @@ pub fn axis_transform_of(artifact: &Artifact) -> anyhow::Result<Option<[(f64, f6
     }))
 }
 
+/// The `(scale, offset)` triple a decimal position column decodes with, from the file's
+/// metadata segment.
+///
+/// A footer read, like `axis_transform_of`: run 38 priced what happens when this is fetched
+/// by materialising columns instead.
+pub fn decimal_transform_of(artifact: &Artifact) -> anyhow::Result<[(f64, f64); 3]> {
+    let session = session();
+    let rt = runtime()?;
+    let bytes = rt.block_on(async {
+        // Metadata segments are not loaded unless asked for, which is the point: this is a
+        // footer read that a scan never pays for.
+        let file = session
+            .open_options()
+            .include_metadata()
+            .open_path(&artifact.path)
+            .await?;
+        anyhow::Ok(
+            file.metadata_segment(TRANSFORM_KEY)
+                .with_context(|| format!("no {TRANSFORM_KEY} metadata segment"))?
+                .clone(),
+        )
+    })?;
+    decode_transform(bytes.as_ref())
+}
+
+/// Decode one stored decimal axis into coordinates.
+///
+/// Deliberately the same arithmetic as [`decode_axis`], per value, so a decimal arm and an
+/// integer arm differ in representation and nothing else. Comparing in stored units instead
+/// — translating the bound once rather than decoding every value — is available to both and
+/// is what `window_predicate` already does for the window cases.
+#[must_use]
+pub fn decode_decimal_axis(
+    d: &::vortex::array::arrays::DecimalArray,
+    (scale, offset): (f64, f64),
+) -> Vec<f64> {
+    use ::vortex::array::dtype::DecimalType;
+    // One allocation, like `decode_axis`. Going via a common integer type first would cost a
+    // second one and make the arms differ in allocations rather than in representation.
+    macro_rules! decode_at {
+        ($ty:ty) => {{
+            let b = d.buffer::<$ty>();
+            // `fl(fl(raw * scale) + offset)`, exactly as a LAS reader computes it. A fused
+            // multiply-add rounds once and would not reproduce it.
+            b.as_slice().iter().map(|raw| *raw as f64 * scale + offset).collect()
+        }};
+    }
+    match d.values_type() {
+        DecimalType::I8 => decode_at!(i8),
+        DecimalType::I16 => decode_at!(i16),
+        DecimalType::I32 => decode_at!(i32),
+        DecimalType::I64 => decode_at!(i64),
+        other => panic!("decimal values_type {other:?} is not a coordinate width"),
+    }
+}
+
 /// A pushable predicate selecting `window`, in whichever representation the column stores.
 ///
 /// For `f64` storage the window's own metres ARE the stored values and the bound goes down
@@ -967,11 +1087,30 @@ pub fn position_axes(
     s: &StructArray,
     ctx: &mut ExecutionCtx,
 ) -> anyhow::Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+    position_axes_with(s, ctx, None)
+}
+
+/// [`position_axes`], with a transform supplied for representations that cannot state their
+/// own.
+///
+/// An extension column carries its transform on its dtype and needs nothing here. A decimal
+/// column carries only its scale there, so the caller — which has the artifact and can read
+/// the metadata segment — supplies the pair.
+pub fn position_axes_with(
+    s: &StructArray,
+    ctx: &mut ExecutionCtx,
+    supplied: Option<[(f64, f64); 3]>,
+) -> anyhow::Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
     let pos = field(s, "position").context("no position column")?;
-    let transform = position_transform(&pos);
+    let transform = position_transform(&pos).or(supplied);
     let storage = position_storage(pos, ctx)?;
     let mut axis = |name: &str, i: usize| -> anyhow::Result<Vec<f64>> {
         let f = field(&storage, name).with_context(|| format!("no {name}"))?;
+        if f.dtype().is_decimal() {
+            let d = f.execute::<::vortex::array::arrays::DecimalArray>(ctx)?;
+            let t = transform.with_context(|| format!("{name} is a decimal with no transform"))?;
+            return Ok(decode_decimal_axis(&d, t[i]));
+        }
         let p = f.execute::<PrimitiveArray>(ctx)?;
         Ok(match transform {
             Some(t) => decode_axis(&p, t[i]),

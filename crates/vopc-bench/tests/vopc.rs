@@ -184,6 +184,43 @@ fn a_row_capped_file_prunes_the_same_shredded_or_not() {
 /// product. If that is ever untrue the saving is a lie, so it is checked rather than
 /// argued — against the LAZ arm, which reads the source directly.
 #[test]
+fn decimal_coordinates_carry_the_same_points_as_f64_ones() {
+    let Ok(inputs) = Inputs::discover() else {
+        eprintln!("skipping: benchmark tile absent");
+        return;
+    };
+    let dir = tempfile::TempDir::new().unwrap();
+    let window = centred_window(inputs.source_bounds().unwrap(), DEFAULT_WINDOW_FRACTION);
+
+    let laz = LazArm;
+    let expected = laz
+        .query(&laz.build(&inputs.tile, dir.path()).unwrap(), window, DEFAULT_LEVEL)
+        .unwrap();
+
+    let decimal = VopcArm::with_decimal_coords();
+    let got = decimal
+        .query(&decimal.build(&inputs.tile, dir.path()).unwrap(), window, DEFAULT_LEVEL)
+        .unwrap();
+
+    assert_eq!(got.full_scan, expected.full_scan, "a point was lost");
+    // The height band is a predicate on decoded z, so it fails on any coordinate that came
+    // back even one count adrift — which is the whole risk of moving the transform off the
+    // column's dtype and into a metadata segment.
+    assert_eq!(
+        got.height_band, expected.height_band,
+        "decoded z does not match the source's z"
+    );
+    let scaled = VopcArm::with_scaled_coords();
+    let scaled_got = scaled
+        .query(&scaled.build(&inputs.tile, dir.path()).unwrap(), window, DEFAULT_LEVEL)
+        .unwrap();
+    assert_eq!(
+        got.window_lod, scaled_got.window_lod,
+        "decimal and integer coordinates must select the same window"
+    );
+}
+
+#[test]
 fn integer_coordinates_carry_the_same_points_as_f64_ones() {
     let Ok(inputs) = Inputs::discover() else {
         eprintln!("skipping: benchmark tile absent");
@@ -245,7 +282,6 @@ fn a_decimal_position_column_round_trips_bit_for_bit() {
     use vortex::array::validity::Validity;
     use vortex::buffer::Buffer;
     use vortex::file::OpenOptionsSessionExt;
-    use vortex::file::WriteOptionsSessionExt;
 
     let Ok(inputs) = Inputs::discover() else {
         eprintln!("skipping: benchmark tile absent");
