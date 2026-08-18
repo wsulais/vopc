@@ -23,6 +23,9 @@ notes = [
     "Decimal coordinates are not a free swap: run 58 measures +7.4% on window_lod and +13.6% on lod_refine against io.geovortex.point.scaled, with non-coordinate cases within 1% as a control. full_scan is 2.5% faster. Decide the API against those numbers, not against runs 56-57 alone.",
     "A decimal read must switch on values_type, not on declared precision: DecimalScheme narrows before compressing, so Decimal(18, s) comes back as values_type I32 or narrower. Assuming the declared width panics.",
     "Do not collect decimal values into a common integer type on a hot path, and do not use mul_add when decoding: a LAS reader computes fl(fl(raw*scale)+offset) and the suite asserts bit-exactness against it.",
+    "Decimal coordinates prune worse: run 59 counts 49 of 59 chunks decoded on a windowed scan against the integer arm 40, for the same filtered rows. That, not canonicalisation cost, is the likely mechanism behind run 58 s 7-14%.",
+    "Before treating the pruning gap as inherent, check whether DecimalByteParts surfaces min/max zone statistics at all. If it does not, the axis predicate prunes on nothing and the gap is a fixable upstream gap rather than a property of decimals.",
+    "VopcArm::chunk_rows splits the input stream, not the on-disk blocking: RepartitionStrategy repartitions to the writer row block size, so sweeping it does not change the scan chunk count. Use WriteStrategyBuilder::with_row_block_size.",
 ]
 
 [[content.acceptance_criteria]]

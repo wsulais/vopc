@@ -4442,3 +4442,74 @@ WHERE THIS LEAVES THE REPRESENTATION
     type and its registration, and costs 7-14% on windowed queries as implemented. That is a
     real price against `io.geovortex.point.scaled`, not the free swap runs 56 and 57 implied,
     and it is the number the API decision has to be made against.
+
+
+Run 59 — 2026-08-18 — the decimal residual is worse pruning, and the sweep that was
+supposed to find it did not vary anything
+------------------------------------------------------------------------------------
+
+FIRST, A BUG THE PRUNING CHECK DEPENDED ON. `axis_range` built the pushed window predicate
+with `ext_storage(...)` unconditionally and took its transform from extension metadata only,
+so for a plain decimal column it addressed the wrong path and compared metres against stored
+counts. `window_only` had been reporting 14 of 15 arms and that is why. Fixed to address the
+axis directly and compare against a `Decimal` scalar in stored units; `window_only` now
+reports all 15 and the agreement tests still pass.
+
+THE SWEEP FAILED. Run 58 guessed the residual was a fixed per-chunk cost, testable by
+sweeping chunk size and watching the delta track chunk count:
+
+        chunk_rows   chunks   int wlod   dec wlod   delta   int lodref  dec lodref  delta
+              1024       59    3.595ms    4.019ms  +11.8%      9.233ms    10.341ms  +12.0%
+              8192       59    3.666ms    4.085ms  +11.4%      9.195ms    10.504ms  +14.2%
+             32768       59    3.596ms    4.103ms  +14.1%      9.125ms    10.537ms  +15.5%
+            131072       59    3.631ms    3.978ms   +9.6%      9.176ms    10.559ms  +15.1%
+
+    CHUNKS SEEN IS 59 IN EVERY ROW. `VopcArm::chunk_rows` splits the array stream handed to
+    the writer; `RepartitionStrategy` then repartitions to the writer's own row block size, so
+    the on-disk blocking — and the scan's chunk count — never moved. The independent variable
+    was never varied, the deltas are noise around 12%, and this sweep says NOTHING about the
+    hypothesis either way. The knob that would is `WriteStrategyBuilder::with_row_block_size`,
+    which the arm does not expose.
+
+WHAT DID EXPLAIN IT: THE DECIMAL ARM DECODES MORE CHUNKS
+
+    Chunks a windowed scan actually visits, counted by folding over the pushed predicate.
+    `rows` is post-filter, so it is also a correctness check.
+
+        arm                    chunks   visited   fraction     rows
+        4a-ordering-only           59        44      74.6%   321410
+        4a-int-coords              59        40      67.8%   323346
+        4a-decimal-coords          59        49      83.1%   323346
+
+    The decimal arm decodes 49 chunks where the integer arm decodes 40 — 22.5% more — for the
+    same window and the SAME filtered row count. That is a pruning result, not a decode-cost
+    result, and it is a better explanation of run 58's 7-14% than the canonicalisation guess:
+    the arm is slower because it reads more.
+
+    `4a-ordering-only` returns 321,410 rows against the other two's 323,346 because the
+    integer and decimal paths widen the translated bound by one stored unit and the f64 path
+    does not. That difference predates this work.
+
+WHY, AND WHAT TO CHECK NEXT — NOT MEASURED
+
+    A decimal position column is a plain struct, so it has no `GeometryAabb` and prunes on
+    per-axis zone maps. Two candidates, and this run distinguishes neither:
+
+      - `DecimalByteParts` may not surface min/max zone statistics to the pruner at all, in
+        which case the axis predicate prunes on nothing and 83% is what "no statistics" looks
+        like.
+      - Or the statistics exist and a decimal comparison prunes less tightly than an integer
+        one.
+
+    The first is cheap to test: read the zone maps off a decimal column and see whether min
+    and max are present. Do that before concluding anything about the representation, because
+    if the statistics are simply missing then this is a fixable gap rather than a property of
+    decimals.
+
+WHERE THIS LEAVES THE REPRESENTATION
+
+    Unchanged on size, losslessness and interop. On query it now has a mechanism as well as a
+    number: 22.5% more chunks decoded on a windowed scan. If the cause is missing zone
+    statistics it is fixable; if it is the loss of the aabb it is the price of dropping the
+    extension type, and it should be weighed against the registration tax that dropping it
+    removes.

@@ -1052,6 +1052,33 @@ pub fn axis_range(
     hi: f64,
 ) -> anyhow::Result<Expression> {
     use ::vortex::array::expr as E;
+    // A decimal position column is a plain struct and states its scale but not its offset, so
+    // both the path to the axis and the source of the transform differ from an extension's.
+    if let Some(t) = decimal_transform_of(artifact).ok() {
+        use ::vortex::array::dtype::DecimalDType;
+        use ::vortex::array::dtype::Nullability;
+        use ::vortex::array::scalar::Scalar;
+        use ::vortex::array::scalar::DecimalValue;
+        let axis = E::get_item(name, E::get_item("position", E::root()));
+        let (scale, offset) = t[idx];
+        let digits = decimal_scale(scale)?;
+        // Translate the bound into stored units, as the integer path does, and widen by one
+        // so a rounding at the boundary cannot exclude a point that belongs in the window.
+        let l = ((lo - offset) / scale).floor() - 1.0;
+        let h = ((hi - offset) / scale).ceil() + 1.0;
+        let dtype = DecimalDType::try_new(18, digits)?;
+        let dec = |v: f64| {
+            Scalar::decimal(
+                DecimalValue::I64(v.clamp(-9e18, 9e18) as i64),
+                dtype,
+                Nullability::NonNullable,
+            )
+        };
+        return Ok(E::and(
+            E::gt_eq(axis.clone(), E::lit(dec(l))),
+            E::lt_eq(axis, E::lit(dec(h))),
+        ));
+    }
     let axis = E::get_item(name, E::ext_storage(E::get_item("position", E::root())));
     Ok(match axis_transform_of(artifact)? {
         // `f64` storage holds metres, so the bound goes down unchanged.
