@@ -123,6 +123,10 @@ process.
 | file bytes | 949,109,648 | 949,274,448 (+0.02%) |
 | write wall clock | 49.3 s | 48.9 s |
 
+The two open times are single measurements of `layout_info`'s `open_path`, unlike the sweep above,
+and they are wall clock for the whole open — I/O, parse and verification together, against footers
+that differ by 2.7×. Neither is a measurement of verification cost on its own.
+
 **That is the whole proposal in one table.** A file 0.83.0 writes and then cannot read becomes one
 it can read, at +0.02% size and no write-time cost.
 
@@ -168,6 +172,45 @@ Reading the table:
 - **The layout shrinks 108×** at page_size 1024, and the file grows **0.09%**.
 - Full scans cost ~20% more wall clock. Selective filters cost ~45% *less*, which is not yet
   attributed — see "What is not settled".
+
+### Where paging stops being optional
+
+Three ceilings are easy to conflate, and only one of them produces the `Too many tables` error:
+
+1. **The verifier's table budget.** A policy knob over how the Rust flatbuffers binding achieves
+   safety: accessors read unchecked, so the whole buffer is verified up front, and `max_tables`
+   bounds that walk. Removable without touching the format — by checked accessors, a different
+   binding generator, or verifying a layout table's children only on descent. That would open
+   every file already written, including this one, with no rewrite and no opt-in. Paging does
+   neither of those things.
+2. **One flatbuffer per layout.** `layout.fbs` declares `root_type Layout` and the Postscript
+   points at its own segment. FlatBuffers offsets are 32-bit, so a single buffer tops out around
+   2 GiB — which is what `max_apparent_size: 1 << 31` in `LAYOUT_VERIFIER` expresses. Unlike (1)
+   this is the wire format, not a policy, and lazy validation does not move it. Splitting the
+   layout across buffers is the only thing that does. **This is the case where paging is necessary
+   rather than preferable.**
+3. **One flatbuffer per segment map.** `[SegmentSpec]` on the `Footer` table is a *struct* vector,
+   so it costs no tables and never trips (1) — but it is 16 bytes per segment in one buffer, and
+   paging leaves it 1:1 with segments. It is the footer floor measured twice above: 19.5 MB of the
+   paged 19.6 MB at 49,152-row blocks, 4.3 MB of 4.33 MB at 8,192. **Nothing in this proposal
+   touches it**, and it reaches the same ~2 GiB ceiling not far behind the layout does.
+
+Where (2) lands, extrapolated at the measured 27.9 bytes per layout node and 16 bytes per segment
+spec, 22 leaf columns, leaves dominating:
+
+| | 49,152 rows/block | 8,192 | 2,048 |
+| --- | --- | --- | --- |
+| 2,715,163,652 rows — Block_3 alone | 1.2M nodes, 34 MB | 7.3M, 203 MB | 29.2M, 814 MB |
+| 6,104,995,918 rows — all three blocks | 2.7M, 76 MB | 16.4M, 457 MB | 65.6M, **1.83 GB** |
+
+The corpus is three LAS 1.2 files, PDRF 3, 207.6 GB, 6,104,995,918 points; the row counts are
+their headers'. Block size is derived from a byte target with `row_block_size: 8192` as the
+multiple, which is why this profile's 4-byte coordinate columns landed at 49,152 while a schema of
+8-byte columns stays near the floor — and finer blocks are the direction spatial pruning pushes.
+
+So the artifact this proposal was built on is **not** a case where paging is required: at 34 MB of
+layout, removing (1) opens it as written. The requirement appears an order of magnitude out, at a
+geometry reachable from defaults, and (3) is waiting behind it either way.
 
 ## Planning without reading the page
 
