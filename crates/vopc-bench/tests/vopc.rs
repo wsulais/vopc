@@ -373,3 +373,76 @@ fn a_decimal_position_column_round_trips_bit_for_bit() {
         }
     }
 }
+
+/// A decimal position column blocks like the `i32` one it replaces.
+///
+/// The same failure mode as `a_row_capped_file_prunes_the_same_shredded_or_not`, reached
+/// from the other side. Coalescing bounds a data block in CANONICAL BYTES, and a decimal's
+/// canonical width comes from its declared precision, not from its values: declaring
+/// `Decimal(18, s)` over counts that fit an `i32` makes the column `i64`, so every block
+/// holds half the rows. That doubles the file's blocks and the splits a filter registers,
+/// and it is invisible in any size number — the file with twice the blocks was 1.1%
+/// SMALLER, because coarser blocks compress better. It reads as the representation pruning
+/// worse when only its blocking has changed. `EVIDENCE.txt` run 61.
+///
+/// Split count is the property that matters and the one that regressed, so it is what this
+/// asserts, rather than the precision that happens to produce it today.
+#[test]
+fn a_decimal_column_blocks_like_the_integer_one_it_replaces() {
+    use vopc_bench::arms::vortex as arm3;
+    use vortex::array::expr::get_item;
+    use vortex::array::expr::pack;
+    use vortex::array::expr::root;
+
+    let Ok(inputs) = Inputs::discover() else {
+        eprintln!("skipping: benchmark tile absent");
+        return;
+    };
+    let dir = tempfile::TempDir::new().unwrap();
+
+    // Splits are the union of the boundaries of every column a scan touches, so projecting
+    // the axes a window filter reads counts the granularity that filter would prune at,
+    // without depending on the filter pruning correctly.
+    let splits = |arm: &VopcArm| -> u64 {
+        let artifact = arm.build(&inputs.tile, dir.path()).unwrap();
+        let projection = pack(
+            [
+                ("c", get_item("classification", root())),
+                ("x", arm3::stored_axis(&artifact, "x").unwrap()),
+                ("y", arm3::stored_axis(&artifact, "y").unwrap()),
+            ],
+            vortex::array::dtype::Nullability::NonNullable,
+        );
+        arm3::VortexArm::scan_fold(&artifact, Some(projection), None, 0u64, |acc, _, _| {
+            Ok(acc + 1)
+        })
+        .unwrap()
+    };
+
+    let integer = splits(&VopcArm::with_scaled_coords());
+    let decimal = splits(&VopcArm::with_decimal_coords());
+    assert_eq!(
+        decimal, integer,
+        "the decimal arm blocks at a different granularity from the integer arm it is \
+         compared against, so any query difference between them is the blocking"
+    );
+}
+
+/// The declared precision follows the values, because it decides the canonical width.
+///
+/// Nine digits is the most an `i32` may declare even though it holds ten, so a count of
+/// 1,000,000,000 is representable but not declarable and has to widen. Pinned because the
+/// boundary is off by an order of magnitude from the type's range and invites an
+/// `i32::MAX` test that would pass while being wrong.
+#[test]
+fn the_declared_decimal_precision_follows_the_counts() {
+    use vopc_bench::arms::vortex::I32_PRECISION;
+    use vopc_bench::arms::vortex::i32_precision;
+
+    assert_eq!(i32_precision(&[0, -1, 999_999_999]), Some(I32_PRECISION));
+    assert_eq!(i32_precision(&[-999_999_999]), Some(I32_PRECISION));
+    assert_eq!(i32_precision(&[1_000_000_000]), None);
+    assert_eq!(i32_precision(&[-1_000_000_000]), None);
+    assert_eq!(i32_precision(&[i32::MAX]), None);
+    assert_eq!(i32_precision(&[i32::MIN]), None);
+}

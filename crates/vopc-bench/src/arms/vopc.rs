@@ -78,6 +78,11 @@ pub struct VopcArm {
     /// real survey data. What it forfeits is `GeometryAabb` and therefore
     /// `GeoIntersectsPrune`; for a point column the per-axis `min`/`max` the shred already
     /// produces is the same box, and run 18 measured it as the faster of the two.
+    ///
+    /// `Decimal` drops the extension type entirely. Run 61 measured that as free on a
+    /// windowed scan once the declared precision keeps the column's canonical width at
+    /// `i32`, which is what keeps its blocking — and therefore its pruning granularity —
+    /// the same as the integer arm's.
     pub coords: arm3::CoordRepr,
     /// Which space-filling curve orders the cells.
     ///

@@ -4558,3 +4558,113 @@ WHAT IT MEANS FOR THE REPRESENTATION
     measurement gap. Worth noting it is not either-or: a per-column statistic over a plain
     struct is what the extension path already synthesises, so a writer could zone the position
     struct as a struct and recover it without an extension type. Untried.
+
+
+Run 61 — 2026-08-18 — runs 59 and 60 measured block sizing, not pruning; the declared decimal
+precision is what to fix
+------------------------------------------------------------------------------------------
+
+Run 60 attributed the decimal arm's extra decoded chunks to the column-level zoned node the
+extension path adds and a plain struct lacks. THAT ATTRIBUTION IS WRONG, and the code says so
+before any measurement does:
+
+  - `minmax_supported_dtype` lists Bool, Primitive, Decimal, Utf8, Binary, Extension, List and
+    FixedSizeList, and falls through to `false` for Struct. `accumulate_extension` computes
+    `min_max` of the extension's STORAGE, which for `io.geovortex.point.scaled` is a struct, so
+    `min_max` returns `Ok(None)` and the node's extrema are null.
+  - `GeometryAabb::zone_stat_default` binds only when `is_native_geometry(dtype)`.
+    `io.geovortex.point.scaled` is not one, so nothing binds an aabb to it either.
+
+A zoned node whose statistics are all null prunes nothing. The 23rd node is real and it is
+empty.
+
+WHAT THE 22.5% ACTUALLY WAS. Coalescing bounds a data block in CANONICAL BYTES, and a decimal's
+canonical width comes from its DECLARED PRECISION, not from its values. Run 56 declared
+`Decimal(18, s)` for every axis, which is `i64`: twice the bytes per row of the `i32` it
+replaces, so half the rows per block, twice the blocks, and twice the split boundaries a filter
+registers over the position column.
+
+    This is the same failure mode as the shredding one `block_row_cap` was written for, reached
+    from the other side. Its own doc comment says it: "blocks are bounded in bytes, so a 24-byte
+    point column reaches the 1 MB target in 49,152 rows and the same column split into three
+    8-byte axes takes 131,072 ... shredding silently coarsens every selective filter over the
+    column by 2.7x".
+
+RUN 59'S DENOMINATOR WAS THE WRONG SCAN. It reported "59 chunks" from a scan projecting
+`classification` with no filter, and "visited" from a filtered scan whose splits are the UNION of
+every column it touches — including the position axes the filter reads. Those are different split
+counts, so 40/59 and 49/59 are not fractions of anything. Corrected: project the same columns the
+filtered scan touches, with no filter. That registers the same splits and prunes nothing, which is
+the baseline the filtered scan should be measured against.
+
+MEASUREMENT. Tile `/tank/temp/coord-decimal/b1.laz`, window `DEFAULT_WINDOW_FRACTION`,
+`bin/decimal_probe`, best of 11. `empty` counts batches that survived pruning and carried no rows.
+
+    (a) as run 59 wrote it — `Decimal(18, s)`, default byte-only blocking
+
+        arm                     bytes   flat  zoned  splits  visited  empty     rows  window_lod  lod_refine
+        4a-int-coords       125719864    356     23      97       24      0   152834     2.773ms     8.689ms
+        4a-decimal-coords   124487868    451     22     129       27      0   152834     3.063ms     9.578ms
+
+    (b) same files, rows per block capped equal — `VOPC_BLOCK_ROWS=49152`
+
+        4a-int-coords       117850544   3808     23     172       27      0   152834     4.009ms    13.140ms
+        4a-decimal-coords   117972588   3807     22     172       27      0   152834     3.979ms    13.158ms
+
+    (c) declared precision chosen from the observed counts — `Decimal(9, s)` on an `i32` buffer,
+        no cap, nothing else changed
+
+        4a-int-coords       125719864    356     23      97       24      0   152834     2.726ms     8.468ms
+        4a-decimal-coords   126125236    355     22      97       24      0   152834     2.773ms     8.556ms
+
+    `empty` IS ZERO IN EVERY ROW. No chunk in any arm survived pruning and then contributed
+    nothing, so no arm's zone maps failed to eliminate a range the other's eliminated. The whole
+    difference in (a) is that the decimal file was cut into finer blocks: 129 splits against 97.
+
+    THE MISSING ZONED NODE COSTS NOTHING MEASURABLE. In (b) and (c) the arms differ by one zoned
+    node and one flat node and agree on splits, visited chunks and both timings to within 2%.
+
+    RUN 60'S 95 EXTRA FLAT NODES ARE EXPLAINED. 451 against 356 in (a); 355 against 356 in (c).
+    They were the extra blocks.
+
+    THE 7-14% RESIDUAL IS EXPLAINED AND MOSTLY GONE. +10.5% and +10.2% in (a); +1.7% and +1.0%
+    in (c). What is left is the fixed per-chunk cost run 58 originally guessed at —
+    canonicalising `DecimalBytePartsArray` where the integer arm unwraps a bit-packed `i32` —
+    correctly sized at last.
+
+    SIZE. (a) had the decimal file 1.1% SMALLER, which flattered it: coarser blocks compress
+    better. At matched blocking it is 0.32% LARGER (126,125,236 against 125,719,864). That is the
+    honest number and it is the one that stands.
+
+DECLARED WIDTH DOES NEED CHOOSING, WHICH REVERSES RUN 57. Run 57 concluded a decimal's declared
+width need not be chosen because `DecimalScheme` narrows it by observed values before compressing.
+That holds for SIZE and is unaffected. It does not hold for BLOCKING, which happens in canonical
+bytes upstream of any compression. So the writer picks the precision from the data:
+`i32_precision` declares 9 when every count fits nine digits and widens to 18 otherwise. Nine, not
+ten, because a precision is a promise about digits and an `i32` holding 1,000,000,000 cannot
+declare it.
+
+PINNED, NOT REMEMBERED. `a_decimal_column_blocks_like_the_integer_one_it_replaces` asserts the two
+arms register the same splits. It fails on the previous behaviour — 86 against 65 on the default
+tile — and passes now. `the_declared_decimal_precision_follows_the_counts` pins the nine-digit
+boundary, which is an order of magnitude off the type's range and invites an `i32::MAX` test that
+would pass while being wrong. Suite: 61 tests, 0 failures, and
+`the_morton_column_decides_whether_the_ordering_pays` fails on the 30 m extract on the parent
+commit too — it is a property of that tile, not of this change.
+
+WHERE THIS LEAVES THE REPRESENTATION
+
+    `Decimal(9, s)` against `io.geovortex.point.scaled`: 0.32% larger whole-file, exact round
+    trip, the same splits, the same visited chunks and the same query timings to within 2%. It is
+    a standard Arrow type with nothing for a consumer to register and a working Arrow bridge,
+    against an extension type that must be registered to open the file at all.
+
+    Nothing measured now argues for keeping the extension type for a POINT column. The
+    column-level zoned node it adds is empty, and the trade run 60 said was "a judgement, not a
+    measurement gap" is not a trade.
+
+    STILL OPEN. A `vortex.geo.point` over `f64` DOES get a real aabb, and
+    `GeoIntersectsPrune` with it; that is a different comparison from this one and runs 18 and 45
+    are the ones that priced it. And a file whose counts exceed nine digits still widens to
+    `i64` and pays (a)'s blocking penalty unless a row cap is set — untested, because no tile
+    here has such counts.

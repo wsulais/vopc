@@ -190,6 +190,57 @@ pub fn decimal_scale(las_scale: f64) -> anyhow::Result<i8> {
         .with_context(|| format!("LAS scale {las_scale} is not a power of ten"))
 }
 
+/// The precision a 64-bit decimal declares: `i64`'s maximum, so any count fits.
+pub const I64_PRECISION: u8 = 18;
+
+/// The precision a 32-bit decimal declares: `i32`'s maximum.
+pub const I32_PRECISION: u8 = 9;
+
+/// The precision to declare over `raw` if a 32-bit decimal can hold it, else `None`.
+///
+/// A decimal's precision is a promise about digits, so nine digits is the most an `i32` may
+/// declare even though it holds ten. Counts outside that need `i64`, which is a real cost
+/// rather than a formality — see `position_column` — so the choice is made from the values
+/// rather than fixed.
+#[must_use]
+pub fn i32_precision(raw: &[i32]) -> Option<u8> {
+    const LIMIT: u32 = 999_999_999;
+    raw.iter()
+        .all(|v| v.unsigned_abs() <= LIMIT)
+        .then_some(I32_PRECISION)
+}
+
+/// The `DecimalDType` a decimal position axis is stored as, read from the file's dtype.
+///
+/// A predicate literal has to carry the column's own precision and scale: the declared
+/// precision is chosen from the data (see [`i32_precision`]), so assuming one makes a
+/// malformed comparison rather than a wrong-but-typed one.
+///
+/// # Errors
+/// Propagates failure to open the file, or a position column that is not a decimal struct.
+pub fn decimal_axis_dtype(
+    artifact: &Artifact,
+    name: &str,
+) -> anyhow::Result<::vortex::array::dtype::DecimalDType> {
+    let session = session();
+    let rt = runtime()?;
+    let dtype = rt.block_on(async {
+        anyhow::Ok(session.open_options().open_path(&artifact.path).await?.dtype().clone())
+    })?;
+    let position = dtype
+        .as_struct_fields()
+        .field("position")
+        .context("no position column")?;
+    let axis = position
+        .as_struct_fields_opt()
+        .context("position is not a struct")?
+        .field(name)
+        .with_context(|| format!("position has no {name}"))?;
+    axis.as_decimal_opt()
+        .copied()
+        .with_context(|| format!("position.{name} is {axis}, not a decimal"))
+}
+
 /// The position column in `repr`.
 ///
 /// For `GeoF64` the geometry tag is kept unconditionally: shredding happens in the layout
@@ -197,21 +248,42 @@ pub fn decimal_scale(las_scale: f64) -> anyhow::Result<i8> {
 /// buffer per axis *and* still reads back as `vortex.geo.point`. Dropping the tag to get the
 /// same layout would forfeit `GeometryAabb` and the spatial prune rules, the trade
 /// `[[RFC-0001:C-COLUMNS]]` 3 already rejected. `Decimal` forfeits them by construction and
-/// leans on per-axis zone maps instead, which is what the query cases price.
+/// leans on per-axis zone maps instead, which run 61 measured as costing nothing on a
+/// windowed scan: at matched blocking the two representations register the same splits and
+/// visit the same chunks.
 fn position_column(c: &Columns, repr: CoordRepr) -> anyhow::Result<ArrayRef> {
     if repr == CoordRepr::Decimal {
         let axis = |i: usize| -> anyhow::Result<ArrayRef> {
             let scale = decimal_scale(c.transforms[i].0)?;
-            let raw: Vec<i64> = c.raw_axis(i)?.into_iter().map(i64::from).collect();
+            let raw = c.raw_axis(i)?;
+            // The declared precision decides the column's CANONICAL WIDTH, and the
+            // coalescing stage sizes a data block in canonical bytes. A `Decimal(18, s)`
+            // axis is `i64`, so it holds half the rows of the `i32` axis it replaces:
+            // twice the blocks, twice the splits a filter registers, and a file that
+            // prunes at a different granularity from the one it is being compared to.
+            // Run 61 measured that, and it is the whole of runs 58-60's decimal residual.
+            if let Some(precision) = i32_precision(&raw) {
+                return Ok(::vortex::array::arrays::DecimalArray::new(
+                    Buffer::copy_from(&raw),
+                    ::vortex::array::dtype::DecimalDType::try_new(precision, scale)?,
+                    Validity::NonNullable,
+                )
+                .into_array());
+            }
+            let wide: Vec<i64> = raw.into_iter().map(i64::from).collect();
             Ok(::vortex::array::arrays::DecimalArray::new(
-                Buffer::copy_from(&raw),
-                ::vortex::array::dtype::DecimalDType::try_new(18, scale)?,
+                Buffer::copy_from(&wide),
+                ::vortex::array::dtype::DecimalDType::try_new(I64_PRECISION, scale)?,
                 Validity::NonNullable,
             )
             .into_array())
         };
         // A plain struct: no extension, so a consumer needs to register nothing, and the
         // per-axis zone maps take over the spatial pruning a geometry aabb would have done.
+        // For this column that is not a downgrade even in principle: an extension over
+        // struct storage has no usable extrema either, because `min_max` returns `None` for
+        // a struct, and `io.geovortex.point.scaled` is not a native geometry so nothing
+        // binds an aabb to it.
         return Ok(StructArray::from_fields(
             [("x", axis(0)?), ("y", axis(1)?), ("z", axis(2)?)].as_slice(),
         )?
@@ -1008,6 +1080,23 @@ pub fn decode_decimal_axis(
     }
 }
 
+/// The path to one stored position axis, in whichever representation the column uses.
+///
+/// A decimal column is a plain struct and the axis is a field of it; an extension column keeps
+/// its storage one level further down. `axis_range` makes the same choice for the same reason;
+/// this exposes it on its own so a caller can project an axis without predicating on it.
+///
+/// # Errors
+/// Propagates failure to read the file's dtype.
+pub fn stored_axis(artifact: &Artifact, name: &str) -> anyhow::Result<Expression> {
+    use ::vortex::array::expr as E;
+    let position = E::get_item("position", E::root());
+    if decimal_transform_of(artifact).is_ok() {
+        return Ok(E::get_item(name, position));
+    }
+    Ok(E::get_item(name, E::ext_storage(position)))
+}
+
 /// A pushable predicate selecting `window`, in whichever representation the column stores.
 ///
 /// For `f64` storage the window's own metres ARE the stored values and the bound goes down
@@ -1054,25 +1143,27 @@ pub fn axis_range(
     use ::vortex::array::expr as E;
     // A decimal position column is a plain struct and states its scale but not its offset, so
     // both the path to the axis and the source of the transform differ from an extension's.
-    if let Some(t) = decimal_transform_of(artifact).ok() {
-        use ::vortex::array::dtype::DecimalDType;
+    if let Ok(t) = decimal_transform_of(artifact) {
         use ::vortex::array::dtype::Nullability;
-        use ::vortex::array::scalar::Scalar;
         use ::vortex::array::scalar::DecimalValue;
+        use ::vortex::array::scalar::Scalar;
         let axis = E::get_item(name, E::get_item("position", E::root()));
         let (scale, offset) = t[idx];
-        let digits = decimal_scale(scale)?;
         // Translate the bound into stored units, as the integer path does, and widen by one
         // so a rounding at the boundary cannot exclude a point that belongs in the window.
         let l = ((lo - offset) / scale).floor() - 1.0;
         let h = ((hi - offset) / scale).ceil() + 1.0;
-        let dtype = DecimalDType::try_new(18, digits)?;
+        // The column's own precision and scale, not an assumed pair: the writer picks the
+        // precision from the data.
+        let dtype = decimal_axis_dtype(artifact, name)?;
+        let narrow = dtype.precision() <= I32_PRECISION;
         let dec = |v: f64| {
-            Scalar::decimal(
-                DecimalValue::I64(v.clamp(-9e18, 9e18) as i64),
-                dtype,
-                Nullability::NonNullable,
-            )
+            let value = if narrow {
+                DecimalValue::I32(v.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
+            } else {
+                DecimalValue::I64(v.clamp(-9e18, 9e18) as i64)
+            };
+            Scalar::decimal(value, dtype, Nullability::NonNullable)
         };
         return Ok(E::and(
             E::gt_eq(axis.clone(), E::lit(dec(l))),

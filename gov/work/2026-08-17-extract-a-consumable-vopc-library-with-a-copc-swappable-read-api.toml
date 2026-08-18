@@ -18,16 +18,17 @@ notes = [
     "The scale lives in the dtype; the offset does not and cannot. An arbitrary f64 offset is not an integer number of scale units, so absolute decimal coordinates are unrepresentable. Read the offset from the header C-ROUNDTRIP already preserves.",
     "Decimals are not GeoArrow-conformant and that is accepted: a consumer converts decimal to f64 at its IO boundary with a cast, where an extension type would require it to know value = raw * scale + offset.",
     "Pushdown on a decimal column is unmeasured. Run 46 measured integer-coordinate pushdown for i32 only, so verify filters push down before treating the representation as settled.",
-    "Declare Decimal(18, s) always; do not select a width from the observed range. Run 57: the wider declaration is 0.2-3.4% SMALLER in all six pairings, and narrowing happens inside compression on the values, where a writer cannot help. 18 also clears LAS ten-digit raw values that Decimal32 cannot hold.",
     "Losslessness is checked, not assumed: a_decimal_position_column_round_trips_bit_for_bit asserts the unscaled integers, the scale, and raw*scale+offset against the source f64 bit-for-bit, under both default and Pco encodings.",
     "Decimal coordinates are not a free swap: run 58 measures +7.4% on window_lod and +13.6% on lod_refine against io.geovortex.point.scaled, with non-coordinate cases within 1% as a control. full_scan is 2.5% faster. Decide the API against those numbers, not against runs 56-57 alone.",
     "A decimal read must switch on values_type, not on declared precision: DecimalScheme narrows before compressing, so Decimal(18, s) comes back as values_type I32 or narrower. Assuming the declared width panics.",
     "Do not collect decimal values into a common integer type on a hot path, and do not use mul_add when decoding: a LAS reader computes fl(fl(raw*scale)+offset) and the suite asserts bit-exactness against it.",
-    "Decimal coordinates prune worse: run 59 counts 49 of 59 chunks decoded on a windowed scan against the integer arm 40, for the same filtered rows. That, not canonicalisation cost, is the likely mechanism behind run 58 s 7-14%.",
-    "Before treating the pruning gap as inherent, check whether DecimalByteParts surfaces min/max zone statistics at all. If it does not, the axis predicate prunes on nothing and the gap is a fixable upstream gap rather than a property of decimals.",
     "VopcArm::chunk_rows splits the input stream, not the on-disk blocking: RepartitionStrategy repartitions to the writer row block size, so sweeping it does not change the scan chunk count. Use WriteStrategyBuilder::with_row_block_size.",
-    "The decimal pruning gap is a missing COLUMN-LEVEL zone statistic, not missing min/max: run 60 counts 22 zoned nodes against the integer arm 23, the axes keep their zone maps, and the absent one is what TableStrategy s extension layout factory adds. Decision is a judgement now, not a measurement gap.",
-    "Possible way to keep both: zone the position struct AS A STRUCT so a per-column statistic exists without an extension type. Untried.",
+    "Runs 59 and 60 measured BLOCK SIZING, not pruning, and run 61 reverses both. Coalescing bounds a data block in canonical bytes and a decimal's canonical width comes from its DECLARED precision, so Decimal(18, s) is i64: half the rows per block, twice the blocks, twice the splits a filter registers. Declare the precision from the observed counts instead — 9 when every count fits nine digits, 18 otherwise.",
+    "The column-level zoned node the extension path adds is EMPTY: min_max returns None for struct storage (minmax_supported_dtype excludes Struct) and GeometryAabb binds only for is_native_geometry, which io.geovortex.point.scaled is not. Run 61 measures it as costing nothing — at matched blocking the arms agree on splits, visited chunks and both timings to within 2%. Nothing argues for keeping the extension type for a point column.",
+    "At matched blocking the decimal file is 0.32% LARGER whole-file, not 1.1% smaller. Run 59's smaller number came from its coarser blocks compressing better, which is not a like-for-like comparison.",
+    "Measure pruning against the split count of the scan being measured. Splits are the union of the boundaries of every column a scan touches, so a filter on x and y contributes the position column's blocks whether or not the projection names them. Run 59's 40/59 and 49/59 took the denominator from a different scan and were not fractions of anything.",
+    "Do not zone the position struct AS A STRUCT to recover a per-column statistic: min_max returns None for Struct, so the node would carry only null extrema. The projection concern was unfounded — Zoned::child_type is LayoutChildType::Transparent, so a field projection passes through — but the statistic does not exist to recover.",
+    "Run 58's +7.4% and +13.6% were mostly blocking. At matched canonical width the residual is +1.7% on window_lod and +1.0% on lod_refine, which is the per-chunk DecimalBytePartsArray canonicalisation cost run 58 originally guessed at.",
 ]
 
 [[content.acceptance_criteria]]
@@ -61,6 +62,6 @@ status = "pending"
 category = "removed"
 
 [[content.acceptance_criteria]]
-text = "Coordinates are Decimal(18, s) with the scale from the LAS header, not io.geovortex.point.scaled; the offset is read from the header C-ROUNDTRIP preserves"
+text = "Coordinates are decimals with the scale from the LAS header and a precision chosen from the observed counts, not io.geovortex.point.scaled; the offset is read from the header C-ROUNDTRIP preserves"
 status = "pending"
 category = "changed"
