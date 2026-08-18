@@ -4513,3 +4513,48 @@ WHERE THIS LEAVES THE REPRESENTATION
     statistics it is fixable; if it is the loss of the aabb it is the price of dropping the
     extension type, and it should be weighed against the registration tax that dropping it
     removes.
+
+
+Run 60 — 2026-08-18 — the decimal statistics are present; the column-level one is not
+-------------------------------------------------------------------------------------
+
+Run 59 left the pruning gap split two ways: either `DecimalByteParts` surfaces no min/max to
+the pruner, which would be a fixable upstream gap, or a decimal prunes less tightly than an
+integer, which is the price of dropping the extension type. This distinguishes them.
+
+FIRST, THE AGGREGATES ARE REQUESTED. `default_zoned_aggregate_fns` binds `Min` and `Max` for
+every dtype except `Utf8` and `Binary`, so a decimal column is in the `_` arm and gets both.
+Nothing declines them for want of a decimal implementation.
+
+THE LAYOUT TREES, same tile, same ingest, out of core
+
+        arm                  vortex.zoned   vortex.flat   inline nodes
+        4a-int-coords                  23           356            408
+        4a-decimal-coords              22           451            502
+
+    ONE fewer zoned node, not three. The three decimal axes keep their zone maps; what is
+    missing is the COLUMN-LEVEL zoned node. That is the one `TableStrategy`'s extension
+    layout factory adds — the shredding patch zones the position column *as an extension*
+    before shredding it, precisely so the per-column statistic survives — and a plain decimal
+    struct never enters that path.
+
+    So the answer is the second branch: the statistics a decimal column carries are per axis,
+    and what the integer representation has in addition is a statistic over the column. Run
+    59's 49 chunks against 40 is the cost of losing it, not of missing min and max.
+
+    NOT EXPLAINED: the decimal file carries 95 MORE flat nodes (451 against 356). It is not
+    accounted for by the missing zoned node, which would remove flats rather than add them.
+    Whatever it is, it did not stop the file being 1.1% SMALLER than the integer one here
+    (124,719,812 bytes against 126,138,752), so it is not costing space.
+
+WHAT IT MEANS FOR THE REPRESENTATION
+
+    Dropping `io.geovortex.point.scaled` for `Decimal(18, s)` buys a standard Arrow type, a
+    working Arrow bridge and nothing for a consumer to register, at the same bytes and exact
+    round trip. It costs a column-level zone statistic, and with it 22.5% more chunks decoded
+    on a windowed scan and 7-14% on the window-shaped query cases.
+
+    That trade is now fully priced on both sides and the decision is a judgement, not a
+    measurement gap. Worth noting it is not either-or: a per-column statistic over a plain
+    struct is what the extension path already synthesises, so a writer could zone the position
+    struct as a struct and recover it without an extension type. Untried.

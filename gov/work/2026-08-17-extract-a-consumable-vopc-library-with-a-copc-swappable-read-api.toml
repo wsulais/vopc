@@ -26,6 +26,8 @@ notes = [
     "Decimal coordinates prune worse: run 59 counts 49 of 59 chunks decoded on a windowed scan against the integer arm 40, for the same filtered rows. That, not canonicalisation cost, is the likely mechanism behind run 58 s 7-14%.",
     "Before treating the pruning gap as inherent, check whether DecimalByteParts surfaces min/max zone statistics at all. If it does not, the axis predicate prunes on nothing and the gap is a fixable upstream gap rather than a property of decimals.",
     "VopcArm::chunk_rows splits the input stream, not the on-disk blocking: RepartitionStrategy repartitions to the writer row block size, so sweeping it does not change the scan chunk count. Use WriteStrategyBuilder::with_row_block_size.",
+    "The decimal pruning gap is a missing COLUMN-LEVEL zone statistic, not missing min/max: run 60 counts 22 zoned nodes against the integer arm 23, the axes keep their zone maps, and the absent one is what TableStrategy s extension layout factory adds. Decision is a judgement now, not a measurement gap.",
+    "Possible way to keep both: zone the position struct AS A STRUCT so a per-column statistic exists without an extension type. Untried.",
 ]
 
 [[content.acceptance_criteria]]
