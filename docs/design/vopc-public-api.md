@@ -139,9 +139,80 @@ genuinely needs an owned LAS record.
   reimplement traversal against a file that does not have one.
 - **No writer, yet.** `WI-2026-08-17-002` owns conversion. The read API must not be shaped
   around a writer that does not exist.
-- **No `Bounds`-in-metres/counts ambiguity in public types.** `Bounds` is always metres. The
-  translation to stored units is internal, and it is the one place a representation change is
-  visible.
+- **No CRS-free `Bounds`.** See below; the harness's bare `(f64, f64, f64, f64)` does not
+  survive into the API.
+
+## Bounds carry a frame, or say they are not carrying one
+
+```rust
+pub struct Bounds { /* private */ }
+
+impl Bounds {
+    fn in_crs(crs: Crs, min: [f64; 3], max: [f64; 3]) -> Self;   // checked
+    fn in_file_crs(min: [f64; 3], max: [f64; 3]) -> Self;        // caller asserts the frame
+}
+// deliberately no Default, and no public fields
+```
+
+The harness type is `pub type Bounds = (f64, f64, f64, f64)`, and the first draft of this
+document called it "always metres". That is wrong under a geographic CRS, where coordinates are
+degrees, and the failure is silent: degrees against a projected file returns an empty window that
+looks like a legitimately empty window.
+
+`[[RFC-0001:C-SURFACE]]` 5 now obliges the frame, and two things about it are deliberate.
+
+**The CRS is optional, and comparison is by identity only.** Two identifiers can denote the same
+system — an authority code, a URI and a serialised definition can all mean one thing — and
+deciding that needs a reference database this library will not carry. So `in_crs` compares
+identifiers and refuses on difference, naming both. It is wrong only in the safe direction: it
+declines a query it could have served rather than serving one in the wrong frame. A caller who
+knows two systems agree uses `in_file_crs`, which puts the assertion at the call site.
+
+**Neither constructor is the default, because `None` must be spelled.** If `Bounds::new` existed
+and left the CRS unset, the unchecked path is what every caller would get by accident and the
+clause would buy nothing.
+
+**Axis order is x/y/z, the position column's own field order** — which for a geographic CRS means
+longitude before latitude, contradicting EPSG's declared order for such systems. Stated rather
+than assumed, because a `Bounds` whose meaning depends on the file's CRS is ambiguous at every
+call site, which is the ambiguity the type exists to remove.
+
+## The Arrow surface
+
+```rust
+file.arrow_batches(&Query) -> impl Stream<Item = Result<RecordBatch>>
+batch.to_record_batch()     -> Result<RecordBatch>
+```
+
+For a consumer that wants Arrow and nothing else — Strider's reader is the case — this is the
+whole API, and it deliberately does not mention `PointBatch`.
+
+**Position exports as one Arrow type whatever the file stores**: the recognised geometry
+encoding, one `f64` per axis, CRS on the column. `[[RFC-0001:C-SURFACE]]` 6 obliges that much;
+the comparative case is the accompanying architecture decision's.
+
+The reason is measured rather than aesthetic, and it was not the expected one. The host resolves
+an extension-typed column through registered Arrow exporter plugins and fails without one —
+which is exactly why this project's retired coordinate extension type could not cross the
+boundary at all, and why `bin/vortex_diff_rows` still excludes `position`. Decimals need no
+plugin, but the host maps *every* decimal to Arrow's 128-bit decimal regardless of precision;
+the narrower arms exist in `vortex-arrow/src/dtype.rs` and are commented out pending support
+elsewhere. So a nine-digit decimal stored in four bytes becomes sixteen at the boundary:
+
+| position, in an Arrow batch | bytes/point |
+| --- | --- |
+| geometry `f64`, three axes | 24 |
+| `Decimal(9, 4)` → `Decimal128`, three axes | 48 |
+
+The representation that is 13.4% smaller on disk (run 62) is twice the size in an Arrow batch.
+Both numbers are real and describe different places. Normalising the export resolves it in the
+direction that also removes the schema branch.
+
+What that costs: the stored integers are not reachable through Arrow. `Axis::stored()` is where
+they live, and a converter writing LAS back out is both the case that wants them and the case
+least likely to want Arrow. Nothing is lost in precision — the exported `f64` is exactly
+`raw * scale + offset`, which `a_decimal_position_column_converts_to_geoarrow_f64_and_back`
+already asserts bit-for-bit in both directions.
 
 ## Coordinates, and the two representations
 

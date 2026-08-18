@@ -35,6 +35,9 @@ notes = [
     "Run 62: at matched blocking, decimals are 5.5% off the file, 13.4% off a three-axis position read, 20.2% off one axis and 10.3% off a windowed filter against vortex.geo.point<f64>. ST_Intersects is unavailable on a decimal column and refuses at plan time. On the geo arm the aabb path reads MORE than the per-axis range path for the same rows, so the geometry type buys the expression rather than pruning power.",
     "Each test cites its clause: // verifies [[RFC-ID:C-X]] <item>; govctl check validates refs, and gov/guard/scripts/check-citations.py fails on a stale item anchor or a citation missing from refs.",
     "Axis has NO get(i) -> f64 by design: it is opaque over a private representation enum, so a per-element accessor would match on that enum once per element and put a branch back inside the row loop. decode_into(&mut [f64]) matches once per batch. Per-batch dispatch is free, which is why DataFusion boxes its batch stream.",
+    "Bounds is x/y/z in the FILE's CRS, longitude before latitude, contradicting EPSG's declared order for geographic systems - stated because a Bounds whose meaning depends on the file is ambiguous at every call site. Constructors are in_crs(crs, ...) and in_file_crs(...), with no Default and no public fields, so the unchecked path has to be spelled.",
+    "vortex-arrow 0.83 maps EVERY decimal to Arrow Decimal128 whatever the precision - the Decimal32/Decimal64 arms are commented out in dtype.rs:344-353 pending DataFusion support. So Decimal(9,4) is 16 bytes at the Arrow boundary: 48 B/point over three axes against geometry f64's 24. Upstream candidate, gated on DataFusion rather than on vortex.",
+    "An extension-typed column crosses the Arrow boundary only through a registered EXPORTER plugin - vortex_geo::initialize registers one for Point, our retired ScaledPoint registered a dtype and none, which is why bin/vortex_diff_rows excludes position. Any future extension type needs the exporter, not just the dtype.",
 ]
 
 [[content.acceptance_criteria]]
@@ -89,5 +92,15 @@ category = "added"
 
 [[content.acceptance_criteria]]
 text = "verifies [[RFC-0001:C-SURFACE]] 4: one consumer source reads two files differing only in coordinate representation and yields the same coordinates"
+status = "pending"
+category = "added"
+
+[[content.acceptance_criteria]]
+text = "verifies [[RFC-0001:C-SURFACE]] 5: a bounded query stating a coordinate reference system not identical to the file's is refused, naming both, and one stating none is served"
+status = "pending"
+category = "added"
+
+[[content.acceptance_criteria]]
+text = "verifies [[RFC-0001:C-SURFACE]] 6: two files differing only in coordinate representation export the same Arrow schema, and the exported coordinates equal those the coordinate accessor yields value for value"
 status = "pending"
 category = "added"
