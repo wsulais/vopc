@@ -3,7 +3,7 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/vopc-bench", "prototypes/PROTOTYPE-gpu-decode", "vendor/vortex-layout", "vendor/vortex-file", "vendor/copc-rs", "vendor/vortex-alp"]
+members = ["crates/vopc", "crates/vopc-bench", "prototypes/PROTOTYPE-gpu-decode", "vendor/vortex-layout", "vendor/vortex-file", "vendor/copc-rs", "vendor/vortex-alp"]
 
 [workspace.package]
 edition = "2024"
