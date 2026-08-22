@@ -4746,3 +4746,106 @@ GOVERNANCE, which is where adoption actually happens
     against the same coordinates stored as the integers LAS already had. That, plus the
     registration tax, is the whole remaining case for decimals — and it is now a number rather
     than an expectation.
+
+
+Run 63 — 2026-08-22 — Strider measured the wrong artifact, and the handoff named it
+-----------------------------------------------------------------------------------
+
+Strider ran the Q26 load-path comparison and found COPC cheaper by 1.52x at matched point
+counts. Its write-up is
+`/home/wael/Documents/work/netzero/code/strider/prototypes/PROTOTYPE-format-load/`. It
+suspected the artifact set and said so before drawing the conclusion. It was right.
+
+THE ARTIFACT HAD NO PCO. Both files in `/tank/temp/vopc-bench-artifacts/b1/` were built
+with `VOPC_COMPACT` unset — visible in their own sidecars, `4a-*.artifact.json`, under
+`fingerprint.env`. Run 52 had already established Pco as the configuration a COPC
+comparison is run in: 5.82 B/pt against COPC's 5.07 on block3.
+
+Same tile, same `VOPC_BLOCK_ROWS=49152`, Pco on:
+
+    arm                     no Pco        Pco     reduction
+    4a-decimal-coords   117,972,236   68,085,660       42.3%
+    4a-int-coords       125,719,864   68,071,040       45.9%
+
+    against COPC (untwine, same extract)  54,208,593
+
+    VOPC/COPC   2.176x  ->  1.256x
+
+Strider's own projection saving was 30% — 117,829,140 to 82,228,260 payload-projected,
+pushdown confirmed by a counting reader rather than assumed. Its arithmetic was
+`0.70 x 2.18 = 1.52`. With the file at 1.256x the same arithmetic gives 0.88, so the
+result inverts and VOPC reads FEWER bytes for the same points.
+
+    THE 0.88 IS NOT MEASURED AND MUST NOT BE QUOTED AS IF IT WERE. It assumes the payload's
+    30% share survives Pco, and it will not exactly: position falls from 43.6% of the file
+    (PROTOTYPE-gpu-decode, decimal row) to 39.1% under Pco, so the four payload columns do
+    not keep their ratio. The margin is close enough that only the measurement settles it,
+    and Strider's harness already performs it. Persistent artifact for the rerun:
+    `/tank/temp/vopc-pco/b1/4a-decimal-coords.vortex`.
+
+WHOSE FAULT: THIS SIDE'S. `handoff-2026-08-22-vopc-for-strider-renderer.md` §5 named the two
+b1 files as "matched pair, both built at VOPC_BLOCK_ROWS=49152 so they are directly
+comparable". Directly comparable to each other, which is what they were built for in runs 61
+and 62 — and not the configuration to compare against COPC. The handoff did not state that
+`VOPC_COMPACT` was unset, and run 52 was two weeks old.
+
+WHAT SURVIVES THE CORRECTION, unchanged and still against us:
+
+  - COARSE-END FLOOR. VOPC's first read was 750,308 bytes for 637 points; COPC's was 795,576
+    for 63,384 — a hundred times the points for the same read. The smallest thing VOPC can
+    read is a block, and at 49,152 rows a level-0 selection of 637 rows pays for the whole
+    block. That is a block-size consequence, not a format one, and 49,152 was chosen in run
+    61 to make two VOPC arms comparable, NOT for progressive rendering. Untested: the same
+    sweep at a renderer-appropriate block size, where the floor should fall roughly with the
+    row count.
+  - ROUND TRIPS. 4.4x to 4.8x more reads for the same points, which over a network matters
+    more than bytes. Not addressed by Pco.
+  - COPC'S INDEX IS NOT THE COST. 11,484 bytes in 3 reads to learn 307 nodes to level 5. The
+    incoming handoff's "COPC needs octree descent and a fetch per node" was wrong about where
+    COPC spends, and Strider's own renderer slowdown that prompted this turned out to be two
+    bugs in its octree descent, since fixed — 2,025 cells per frame down to 48. So "VOPC
+    removes the traversal" has little left to win.
+  - DECODE IS STILL UNMEASURED, and it is the one place VOPC should win, LAZ's arithmetic
+    coder being serial. Strider's COPC arm decodes 8.45 M points in 2,048 ms single-threaded.
+    Its two attempts at a VOPC figure both measured planning: `Array::len` is footer metadata,
+    and `nbytes` after `to_canonical` reported 9.65 B/point against the 21 four flat columns
+    need, so it reports an encoded footprint rather than a materialised one. To force
+    materialisation, execute each column to its canonical array and read the slice —
+    `field.execute::<PrimitiveArray>(ctx)?.as_slice::<f64>()` — and consume it so the read
+    cannot be elided. That is what `arms/vortex.rs` does on every query path.
+
+SECOND FAULT, AND IT IS AN ADOPTION BLOCKER: A SHREDDED FILE NEEDS THE PATCH TO READ
+
+Strider reported `4a-ordering-only.vortex` unreadable — `Other error: Expected struct dtype`
+— on every case including an unfiltered raw scan, while the decimal artifact read fine.
+
+It is not the file. Both copies open here and report an identical struct root, and this
+repository's own `vopc` integration tests pass against the exact path Strider named:
+
+    dtype: {position=vortex.geo.point[...]({x=f64, y=f64, z=f64}), intensity=u16, ...}
+    rows:  8452432
+
+The mechanism is `[patch.crates-io]`, which applies only from the workspace being built.
+This repository's root redirects `vortex-layout`, `vortex-file`, `vortex-alp` and `copc-rs`
+to `vendor/`. A consumer depending on `crates/vopc` BY PATH from its own workspace inherits
+none of that and links stock `vortex-layout` 0.83.0 — which has no extension-struct
+shredding, so it cannot read a position column that is a struct layout under an extension
+dtype.
+
+The asymmetry in Strider's own results is the control: the geometry artifact is shredded and
+failed; the decimal artifact is a plain struct, needs no shredding, and read correctly.
+
+    Confirming test, one line on the consumer's side: add this repository's four
+    `[patch.crates-io]` entries and re-read the same file. Alternatively rebuild the geometry
+    artifact with `VORTEX_SHRED_EXTENSIONS=0`, which writes upstream 0.83.0's layout.
+
+`docs/upstream/extension-struct-shredding.md` says backward compatibility is "settled: ...
+files written by 0.83.0 keep reading". That is the OTHER direction. Nothing in it addresses
+whether a file this patch WRITES can be read by a reader without it, and the answer appears to
+be no. A maintainer would ask, so the doc needs the forward direction stated and measured
+before the patch is proposed.
+
+AND IT IS A NEW ARGUMENT FOR THE DECIMAL REPRESENTATION, which ADR-0007 does not have. A
+fixed-point position column is an ordinary struct, so it needs no layout patch to read; the
+geometry representation, as this profile writes it, does. "Nothing to register" was argued on
+Arrow extension types; this is a stronger version of the same point, one layer down.

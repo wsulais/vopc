@@ -8,6 +8,26 @@ SPDX-FileCopyrightText: Copyright the GeoVortex contributors
 Reading VOPC files. First cut — enough for a consumer to build against, and honest about
 what is missing.
 
+## Consuming this from another workspace
+
+**Replicate this repository's `[patch.crates-io]` entries in your own workspace root.**
+`[patch]` applies only from the workspace being built, so a path dependency on this crate links
+stock `vortex-layout` 0.83 — which cannot read a position column written with extension-struct
+shredding, and fails with `Expected struct dtype` on every case, including an unfiltered scan.
+
+```toml
+[patch.crates-io]
+vortex-layout = { path = ".../geovortex/vendor/vortex-layout" }
+vortex-file   = { path = ".../geovortex/vendor/vortex-file" }
+vortex-alp    = { path = ".../geovortex/vendor/vortex-alp" }
+copc-rs       = { path = ".../geovortex/vendor/copc-rs" }
+```
+
+A fixed-point file is a plain struct and needs none of this; only the geometry representation
+does. `EVIDENCE.txt` run 63.
+
+## Usage
+
 ```rust
 use futures::StreamExt as _;
 use vopc::{Bounds, Query, VopcFile};
